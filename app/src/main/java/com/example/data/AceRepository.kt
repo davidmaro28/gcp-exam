@@ -10,7 +10,10 @@ import com.example.data.local.QuestionProgressEntity
 import com.example.data.local.TestSessionEntity
 import com.example.data.local.TranslationReportEntity
 import com.example.data.remote.CloudSyncRepository
+import com.example.data.remote.GitHubExamContributor
+import com.example.data.remote.GitHubPrResult
 import com.example.data.remote.ProgressKey
+import java.io.File
 import com.example.model.AffectedTranslationPart
 import com.example.model.DisplayLanguage
 import com.example.model.ExamCatalogEntry
@@ -74,6 +77,7 @@ class AceRepository(
     private val dao: AppDao = AceDatabase.getInstance(context).appDao(),
     private val loader: QuestionBankLoader = QuestionBankLoader(context),
     private val cloudSync: CloudSyncRepository = CloudSyncRepository(context),
+    private val gitHubContributor: GitHubExamContributor = GitHubExamContributor(context),
     private val auth: FirebaseAuth = Firebase.auth,
 ) {
     private val appContext = context.applicationContext
@@ -279,8 +283,7 @@ class AceRepository(
         return try {
             val parsed = loader.saveImportedComments(examId, uri)
             if (_selectedExamId.value == examId) {
-                _commentsByQuestion.value = parsed
-                _hasImportedCommentsOverride.value = true
+                loadExamByIdInternal(examId)
             }
             val custom = dao.getCustomExamsOnce().firstOrNull { it.examId == examId }
             if (custom != null) {
@@ -293,6 +296,30 @@ class AceRepository(
             }
             _commentsRefreshTick.value += 1
             Result.success(parsed.size)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun clearLocalCommentsOverride(examId: String): Result<Unit> {
+        return try {
+            loader.clearImportedComments(examId)
+            if (_selectedExamId.value == examId) {
+                loadExamByIdInternal(examId)
+            }
+            val custom = dao.getCustomExamsOnce().firstOrNull { it.examId == examId }
+            if (custom != null) {
+                dao.upsertCustomExam(
+                    custom.copy(
+                        hasCommentsFile = false,
+                        updatedAt = System.currentTimeMillis(),
+                    )
+                )
+            }
+            _commentsRefreshTick.value += 1
+            Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -378,6 +405,36 @@ class AceRepository(
         if (_selectedExamId.value == examId) {
             selectExam(DEFAULT_EXAM_ID)
         }
+    }
+
+    fun getSavedGitHubRepo(): String = gitHubContributor.getSavedRepoSlug()
+
+    suspend fun submitExamPullRequest(
+        examId: String,
+        repoSlug: String,
+        branchName: String,
+        githubToken: String,
+    ): Result<GitHubPrResult> {
+        val entry = availableExams.value.firstOrNull { it.id == examId }
+            ?: return Result.failure(IllegalStateException("No se encontró el examen '$examId'."))
+        return gitHubContributor.submitExamPullRequest(
+            entry = entry,
+            repoSlugInput = repoSlug,
+            branchNameInput = branchName,
+            githubToken = githubToken,
+        )
+    }
+
+    suspend fun exportExamPrZip(
+        examId: String,
+        branchName: String,
+    ): Result<File> {
+        val entry = availableExams.value.firstOrNull { it.id == examId }
+            ?: return Result.failure(IllegalStateException("No se encontró el examen '$examId'."))
+        return gitHubContributor.exportPrBundleZip(
+            entry = entry,
+            branchNameInput = branchName,
+        )
     }
 
     fun observeSession(sessionId: String): Flow<DecodedTestSession?> =

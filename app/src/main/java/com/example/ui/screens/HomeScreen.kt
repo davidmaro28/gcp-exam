@@ -40,6 +40,8 @@ import androidx.compose.material.icons.outlined.Shuffle
 import androidx.compose.material.icons.outlined.Translate
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.outlined.UploadFile
+import androidx.compose.material.icons.outlined.WarningAmber
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
@@ -57,6 +59,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -96,9 +99,11 @@ fun HomeScreen(
     onOpenTranslationRegistry: () -> Unit,
     onOpenSyncSheet: () -> Unit,
     onImportCommentsUri: (Uri) -> Unit,
+    onClearLocalComments: () -> Unit,
     onClearCommentsStatus: () -> Unit,
 ) {
     var showExcludedDialog by remember { mutableStateOf(false) }
+    var showLocalCommentsWarning by remember { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
     val commentsLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
@@ -376,16 +381,21 @@ fun HomeScreen(
                             }
                         }
 
-                        // 4. Community comments.txt loader card
+                        // 4. Community comments.json loader card
                         item {
                             CommentsFileStatusCard(
                                 loadedQuestionCount = uiState.loadedCommentsQuestionCount,
                                 hasImportedOverride = uiState.hasImportedCommentsOverride,
                                 onImportComments = {
-                                    commentsLauncher.launch(
-                                        arrayOf("application/json", "text/plain", "*/*")
-                                    )
+                                    if (uiState.loadedCommentsQuestionCount > 0) {
+                                        showLocalCommentsWarning = true
+                                    } else {
+                                        commentsLauncher.launch(
+                                            arrayOf("application/json", "text/plain", "*/*")
+                                        )
+                                    }
                                 },
+                                onClearLocalComments = onClearLocalComments,
                                 onSwitchExam = onOpenExamsHub,
                             )
                         }
@@ -433,6 +443,47 @@ fun HomeScreen(
         ExcludedQuestionsDialog(
             excludedQuestions = uiState.bankSummary.excludedQuestions,
             onDismiss = { showExcludedDialog = false },
+        )
+    }
+
+    if (showLocalCommentsWarning) {
+        AlertDialog(
+            onDismissRequest = { showLocalCommentsWarning = false },
+            icon = {
+                Icon(
+                    imageVector = Icons.Outlined.WarningAmber,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.tertiary,
+                )
+            },
+            title = { Text("¿Añadir comentarios localmente?") },
+            text = {
+                Text(
+                    "Este examen ya tiene comentarios cargados (${uiState.loadedCommentsQuestionCount} preguntas). " +
+                        "El JSON que añadas se guardará únicamente en local en este dispositivo para no entrar en conflicto ni alterar los comentarios compartidos."
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showLocalCommentsWarning = false
+                        commentsLauncher.launch(
+                            arrayOf("application/json", "text/plain", "*/*")
+                        )
+                    },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text("Elegir JSON")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showLocalCommentsWarning = false },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text("Cancelar")
+                }
+            },
         )
     }
 }
@@ -689,6 +740,7 @@ private fun CommentsFileStatusCard(
     loadedQuestionCount: Int,
     hasImportedOverride: Boolean,
     onImportComments: () -> Unit,
+    onClearLocalComments: () -> Unit,
     onSwitchExam: () -> Unit,
 ) {
     Card(
@@ -714,53 +766,93 @@ private fun CommentsFileStatusCard(
                 )
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Comentarios de comunidad (comments.txt)",
+                        text = "Comentarios de comunidad (comments.json)",
                         style = MaterialTheme.typography.titleSmall,
                     )
                     Text(
                         text = if (loadedQuestionCount > 0) {
-                            val source = if (hasImportedOverride) "archivo importado" else "archivo incluido"
+                            val source = if (hasImportedOverride) "incluidos + locales" else "archivo incluido"
                             "$loadedQuestionCount pregunta(s) con comentarios cargados ($source). Se muestran bajo demanda tras responder."
                         } else {
-                            "Sin archivo comments.txt cargado todavía para este examen."
+                            "Sin archivo comments.json cargado todavía para este examen."
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
             }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                OutlinedButton(
-                    onClick = onImportComments,
-                    modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = 48.dp)
-                        .testTag("home_import_comments_button"),
+
+            if (loadedQuestionCount > 0) {
+                Surface(
+                    shape = MaterialTheme.shapes.small,
+                    color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.55f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.35f)),
                 ) {
-                    Icon(
-                        imageVector = Icons.Outlined.UploadFile,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text("Cargar comments.txt")
+                    Row(
+                        modifier = Modifier.padding(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.Top,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.WarningAmber,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.tertiary,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = "Aviso: Ya existen comentarios. Si añades otro JSON se guardará únicamente de forma local en este dispositivo para evitar conflictos.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onTertiaryContainer,
+                        )
+                    }
                 }
-                OutlinedButton(
-                    onClick = onSwitchExam,
-                    modifier = Modifier
-                        .heightIn(min = 48.dp)
-                        .testTag("home_switch_exam_button"),
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Icon(
-                        imageVector = Icons.Outlined.GridView,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text("Exámenes")
+                    OutlinedButton(
+                        onClick = onImportComments,
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("home_import_comments_button"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.UploadFile,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text("Añadir comentarios (JSON)")
+                    }
+                    OutlinedButton(
+                        onClick = onSwitchExam,
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("home_switch_exam_button"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.GridView,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text("Exámenes")
+                    }
+                }
+                if (hasImportedOverride) {
+                    TextButton(
+                        onClick = onClearLocalComments,
+                        modifier = Modifier
+                            .align(Alignment.End)
+                            .heightIn(min = 48.dp)
+                            .testTag("home_clear_local_comments_button"),
+                    ) {
+                        Text("Quitar comentarios locales")
+                    }
                 }
             }
         }

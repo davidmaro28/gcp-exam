@@ -912,7 +912,7 @@ fun CommunityCommentsSection(
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                 ) {
                     Text(
-                        text = "No hay comentarios cargados en comments.txt para la pregunta #$questionNumber. Puedes importar tu archivo comments.txt completo desde el panel del examen o en el Hub de exámenes.",
+                        text = "No hay comentarios cargados en comments.json para la pregunta #$questionNumber. Puedes añadir tu archivo JSON desde el panel del examen o en el selector de exámenes.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(14.dp),

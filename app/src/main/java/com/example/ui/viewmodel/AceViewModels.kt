@@ -8,6 +8,9 @@ import com.example.data.DecodedTestSession
 import com.example.data.SyncStatusState
 import com.example.data.local.QuestionProgressEntity
 import com.example.data.local.TranslationReportEntity
+import com.example.data.remote.GitHubExamContributor
+import com.example.data.remote.GitHubPrResult
+import java.io.File
 import com.example.model.AffectedTranslationPart
 import com.example.model.DisplayLanguage
 import com.example.model.ExamCatalogEntry
@@ -38,6 +41,13 @@ data class ExamHubCardItem(
     val activeSessionLabel: String?,
 )
 
+sealed interface PrSubmissionState {
+    data object Idle : PrSubmissionState
+    data object Submitting : PrSubmissionState
+    data class Success(val result: GitHubPrResult) : PrSubmissionState
+    data class Error(val message: String) : PrSubmissionState
+}
+
 data class ExamsHubUiState(
     val hasInitialized: Boolean = false,
     val selectedExamId: String? = null,
@@ -46,6 +56,8 @@ data class ExamsHubUiState(
     val isBusy: Boolean = false,
     val statusMessage: String? = null,
     val errorMessage: String? = null,
+    val savedGitHubRepo: String = GitHubExamContributor.DEFAULT_REPO_HINT,
+    val prSubmissionState: PrSubmissionState = PrSubmissionState.Idle,
 )
 
 class ExamsHubViewModel(
@@ -55,6 +67,8 @@ class ExamsHubViewModel(
     private val _isBusy = MutableStateFlow(false)
     private val _statusMessage = MutableStateFlow<String?>(null)
     private val _errorMessage = MutableStateFlow<String?>(null)
+    private val _savedGitHubRepo = MutableStateFlow(repository.getSavedGitHubRepo())
+    private val _prSubmissionState = MutableStateFlow<PrSubmissionState>(PrSubmissionState.Idle)
 
     private val hubCatalogFlow = combine(
         repository.hasInitialized,
@@ -90,21 +104,37 @@ class ExamsHubViewModel(
         }.let { items -> Triple(hasInit, selectedId, items) }
     }
 
-    val uiState: StateFlow<ExamsHubUiState> = combine(
-        hubCatalogFlow,
-        repository.syncStatus,
+    private val hubFeedbackFlow = combine(
         _isBusy,
         _statusMessage,
         _errorMessage,
-    ) { catalogTriple, syncStatus, isBusy, statusMsg, errorMsg ->
+        _savedGitHubRepo,
+        _prSubmissionState,
+    ) { isBusy, statusMsg, errorMsg, savedRepo, prState ->
+        HubFeedbackSnapshot(
+            isBusy = isBusy,
+            statusMessage = statusMsg,
+            errorMessage = errorMsg,
+            savedGitHubRepo = savedRepo,
+            prSubmissionState = prState,
+        )
+    }
+
+    val uiState: StateFlow<ExamsHubUiState> = combine(
+        hubCatalogFlow,
+        repository.syncStatus,
+        hubFeedbackFlow,
+    ) { catalogTriple, syncStatus, feedback ->
         ExamsHubUiState(
             hasInitialized = catalogTriple.first,
             selectedExamId = catalogTriple.second,
             exams = catalogTriple.third,
             syncStatus = syncStatus,
-            isBusy = isBusy,
-            statusMessage = statusMsg,
-            errorMessage = errorMsg,
+            isBusy = feedback.isBusy,
+            statusMessage = feedback.statusMessage,
+            errorMessage = feedback.errorMessage,
+            savedGitHubRepo = feedback.savedGitHubRepo,
+            prSubmissionState = feedback.prSubmissionState,
         )
     }.stateIn(
         scope = viewModelScope,
@@ -134,9 +164,24 @@ class ExamsHubViewModel(
             val res = repository.importCommentsForExam(examId, uri)
             _isBusy.value = false
             res.onSuccess { count ->
-                _statusMessage.value = "Comentarios importados: $count preguntas con hilos en '$examId'."
+                _statusMessage.value = "Comentarios locales añadidos ($count preguntas en '$examId'). Solo aplican en este dispositivo."
             }.onFailure { err ->
-                _errorMessage.value = err.localizedMessage ?: "El archivo no tiene un formato de comentarios válido."
+                _errorMessage.value = err.localizedMessage ?: "El archivo comments.json no tiene un formato válido."
+            }
+        }
+    }
+
+    fun clearLocalCommentsForExam(examId: String) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            _errorMessage.value = null
+            _statusMessage.value = null
+            val res = repository.clearLocalCommentsOverride(examId)
+            _isBusy.value = false
+            res.onSuccess {
+                _statusMessage.value = "Comentarios locales eliminados para '$examId'."
+            }.onFailure { err ->
+                _errorMessage.value = err.localizedMessage ?: "No se pudieron restablecer los comentarios."
             }
         }
     }
@@ -181,11 +226,69 @@ class ExamsHubViewModel(
         }
     }
 
+    fun submitExamPullRequest(
+        examId: String,
+        repoSlug: String,
+        branchName: String,
+        token: String,
+    ) {
+        viewModelScope.launch {
+            _prSubmissionState.value = PrSubmissionState.Submitting
+            val res = repository.submitExamPullRequest(
+                examId = examId,
+                repoSlug = repoSlug,
+                branchName = branchName,
+                githubToken = token,
+            )
+            _savedGitHubRepo.value = repository.getSavedGitHubRepo()
+            res.onSuccess { prResult ->
+                _prSubmissionState.value = PrSubmissionState.Success(prResult)
+                _statusMessage.value =
+                    "PR #${prResult.pullRequestNumber} creada en rama '${prResult.branchName}'."
+            }.onFailure { err ->
+                _prSubmissionState.value = PrSubmissionState.Error(
+                    err.localizedMessage ?: "No se pudo crear la rama o la Pull Request."
+                )
+            }
+        }
+    }
+
+    fun exportExamPrZip(
+        examId: String,
+        branchName: String,
+        onReady: (File) -> Unit,
+    ) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            _errorMessage.value = null
+            val res = repository.exportExamPrZip(examId, branchName)
+            _isBusy.value = false
+            res.onSuccess { file ->
+                onReady(file)
+            }.onFailure { err ->
+                _errorMessage.value =
+                    err.localizedMessage ?: "No se pudo generar el ZIP para la Pull Request."
+            }
+        }
+    }
+
+    fun resetPrSubmissionState() {
+        _prSubmissionState.value = PrSubmissionState.Idle
+    }
+
     fun clearMessages() {
         _statusMessage.value = null
         _errorMessage.value = null
     }
 }
+
+private data class HubFeedbackSnapshot(
+    val isBusy: Boolean,
+    val statusMessage: String?,
+    val errorMessage: String?,
+    val savedGitHubRepo: String,
+    val prSubmissionState: PrSubmissionState,
+)
 
 data class HomeUiState(
     val isLoading: Boolean = true,
@@ -313,11 +416,21 @@ class HomeViewModel(
             _commentsStatusMessage.value = null
             val result = repository.importCommentsForExam(examId, uri)
             result.onSuccess { count ->
-                _commentsStatusMessage.value = "Archivo comments.txt cargado ($count preguntas con comentarios)."
+                _commentsStatusMessage.value =
+                    "Archivo comments.json añadido solo en local ($count preguntas con comentarios)."
             }.onFailure { err ->
                 _commentsStatusMessage.value =
-                    "Error al leer comments.txt: ${err.localizedMessage ?: "formato inválido"}"
+                    "Error al leer comments.json: ${err.localizedMessage ?: "formato inválido"}"
             }
+        }
+    }
+
+    fun clearLocalCommentsForActiveExam() {
+        val examId = repository.selectedExamId.value ?: AceRepository.DEFAULT_EXAM_ID
+        viewModelScope.launch {
+            _commentsStatusMessage.value = null
+            repository.clearLocalCommentsOverride(examId)
+            _commentsStatusMessage.value = "Comentarios locales eliminados. Se usan los incluidos en el examen."
         }
     }
 

@@ -148,8 +148,12 @@ fun AceExamApp() {
                     }
                 },
                 onImportCommentsForExam = hubViewModel::importCommentsForExam,
+                onClearLocalCommentsForExam = hubViewModel::clearLocalCommentsForExam,
                 onImportCustomExam = hubViewModel::importCustomExam,
                 onDeleteCustomExam = hubViewModel::deleteCustomExam,
+                onSubmitExamPullRequest = hubViewModel::submitExamPullRequest,
+                onExportExamPrZip = hubViewModel::exportExamPrZip,
+                onResetPrSubmissionState = hubViewModel::resetPrSubmissionState,
                 onClearMessages = hubViewModel::clearMessages,
                 onOpenSyncSheet = { showSyncSheet = true },
             )
@@ -183,6 +187,7 @@ fun AceExamApp() {
                     showSyncSheet = true
                 },
                 onImportCommentsUri = homeViewModel::importCommentsForActiveExam,
+                onClearLocalComments = homeViewModel::clearLocalCommentsForActiveExam,
                 onClearCommentsStatus = homeViewModel::clearCommentsStatus,
             )
         }

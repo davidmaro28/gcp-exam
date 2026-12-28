@@ -7,7 +7,9 @@ import com.example.data.local.AceDatabase
 import com.example.data.local.QuestionBankLoader
 import com.example.data.local.QuestionProgressEntity
 import com.example.data.local.TestSessionEntity
+import com.example.data.remote.GitHubExamContributor
 import com.example.model.DisplayLanguage
+import com.example.model.ExamCatalogEntry
 import com.example.model.ExclusionReason
 import com.example.model.ManualOverride
 import com.example.model.QuestionEvaluation
@@ -48,7 +50,7 @@ class AceQuestionBankTest {
         assertEquals(8, summary.tiedCount)
         assertEquals(1, summary.noVotesCount)
 
-        // Seeded example comments.txt includes Q#1 and Q#2
+        // Bundled ace/comments.json includes Q#1 and Q#2
         assertTrue(loaded.commentsByQuestion[1].orEmpty().isNotEmpty())
         assertTrue(loaded.commentsByQuestion[2].orEmpty().isNotEmpty())
 
@@ -302,5 +304,75 @@ class AceQuestionBankTest {
 
         val attemptsOnly = unseen.copy(attempts = 1)
         assertFalse(QuestionEvaluation.isUnanswered(attemptsOnly))
+    }
+
+    @Test
+    fun `github pr contributor sanitizes branch names, parses repo slugs, and merges catalog json`() {
+        assertEquals(
+            "professional-cloud-architect-es",
+            GitHubExamContributor.sanitizeBranchName("  Professional Cloud Architect (ES)!! "),
+        )
+        assertEquals(
+            "diseno-arquitectura-gcp",
+            GitHubExamContributor.sanitizeBranchName("Diseño Arquitectura / GCP"),
+        )
+        assertEquals("nuevo-examen", GitHubExamContributor.sanitizeBranchName("   ///   "))
+
+        val parsed = GitHubExamContributor.parseRepoSlug("https://github.com/davidmaro28/ace-prep.git")
+        assertEquals("davidmaro28", parsed.owner)
+        assertEquals("ace-prep", parsed.repo)
+        assertEquals("davidmaro28/ace-prep", parsed.fullSlug)
+
+        val existingCatalog = """
+            [
+              {
+                "id": "ace",
+                "shortCode": "ACE",
+                "title": "Associate Cloud Engineer",
+                "provider": "Google Cloud",
+                "description": "Original ACE",
+                "primaryLanguage": "EN",
+                "secondaryLanguage": "ES",
+                "questionsPath": "./exams/ace/questions_en.json",
+                "questionsEsPath": "./exams/ace/questions_es.json",
+                "commentsPath": "./exams/ace/comments.json"
+              }
+            ]
+        """.trimIndent()
+
+        val newEntry = ExamCatalogEntry(
+            id = "pca",
+            shortCode = "PCA",
+            title = "Professional Cloud Architect",
+            provider = "Google Cloud",
+            description = "Arquitectura GCP",
+            primaryLanguage = "EN",
+            secondaryLanguage = "ES",
+            questionsPath = "/local/questions.json",
+            questionsEsPath = "/local/questions_es.json",
+            commentsPath = "/local/comments.json",
+            isCustom = true,
+            hasImportedCommentsOverride = true,
+        )
+
+        val webMerged = org.json.JSONArray(
+            GitHubExamContributor.mergeCatalogJson(existingCatalog, newEntry, isWeb = true)
+        )
+        assertEquals(2, webMerged.length())
+        assertEquals("ace", webMerged.getJSONObject(0).getString("id"))
+        val webPca = webMerged.getJSONObject(1)
+        assertEquals("pca", webPca.getString("id"))
+        assertEquals("./exams/pca/questions_en.json", webPca.getString("questionsPath"))
+        assertEquals("./exams/pca/questions_es.json", webPca.getString("questionsEsPath"))
+        assertEquals("./exams/pca/comments.json", webPca.getString("commentsPath"))
+
+        val androidMerged = org.json.JSONArray(
+            GitHubExamContributor.mergeCatalogJson(webMerged.toString(), newEntry, isWeb = false)
+        )
+        // Updating existing id does not duplicate entries
+        assertEquals(2, androidMerged.length())
+        val androidPca = androidMerged.getJSONObject(1)
+        assertEquals("exams/pca/questions_en.json", androidPca.getString("questionsPath"))
+        assertEquals("exams/pca/comments.json", androidPca.getString("commentsPath"))
     }
 }

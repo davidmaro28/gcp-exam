@@ -29,7 +29,14 @@ class QuestionBankLoader(private val context: Context) {
 
     fun examImportDir(examId: String): File = File(importsRootDir(), examId)
 
-    fun importedCommentsFile(examId: String): File = File(examImportDir(examId), "comments.txt")
+    fun importedCommentsFile(examId: String): File = File(examImportDir(examId), "comments.json")
+
+    private fun existingImportedCommentsFile(examId: String): File? {
+        val jsonFile = importedCommentsFile(examId)
+        if (jsonFile.exists()) return jsonFile
+        val legacyTxtFile = File(examImportDir(examId), "comments.txt")
+        return legacyTxtFile.takeIf { it.exists() }
+    }
 
     fun importedQuestionsFile(examId: String): File = File(examImportDir(examId), "questions.json")
 
@@ -40,7 +47,7 @@ class QuestionBankLoader(private val context: Context) {
         val adapter = moshi.adapter<List<ExamCatalogEntry>>(type)
         val json = context.assets.open("exams/catalog.json").bufferedReader().use { it.readText() }
         adapter.fromJson(json).orEmpty().map { entry ->
-            entry.copy(hasImportedCommentsOverride = importedCommentsFile(entry.id).exists())
+            entry.copy(hasImportedCommentsOverride = existingImportedCommentsFile(entry.id) != null)
         }
     }
 
@@ -62,18 +69,25 @@ class QuestionBankLoader(private val context: Context) {
             examId = entry.id,
         )
 
-        val (commentsText, isOverride) = readCommentsText(entry)
-        val commentsMap = if (!commentsText.isNullOrBlank()) {
-            runCatching { QuestionEvaluation.parseCommentsJson(commentsText) }.getOrDefault(emptyMap())
+        val bundledMap = readBundledCommentsMap(entry)
+        val localFile = existingImportedCommentsFile(entry.id)
+        val localMap = if (localFile != null) {
+            runCatching { QuestionEvaluation.parseCommentsJson(localFile.readText()) }.getOrDefault(emptyMap())
         } else {
             emptyMap()
         }
 
+        // Merge local comments over bundled comments by questionNumber so bundled comments are never broken
+        val mergedComments = LinkedHashMap<Int, List<QuestionComment>>(bundledMap.size + localMap.size)
+        mergedComments.putAll(bundledMap)
+        mergedComments.putAll(localMap)
+
+        val hasLocalOverride = localFile != null && localMap.isNotEmpty()
         LoadedExamData(
-            entry = entry.copy(hasImportedCommentsOverride = isOverride),
+            entry = entry.copy(hasImportedCommentsOverride = hasLocalOverride),
             bank = bank,
-            commentsByQuestion = commentsMap,
-            hasImportedCommentsOverride = isOverride,
+            commentsByQuestion = mergedComments,
+            hasImportedCommentsOverride = hasLocalOverride,
         )
     }
 
@@ -93,12 +107,20 @@ class QuestionBankLoader(private val context: Context) {
             val text = readUriText(uri)
             val parsed = QuestionEvaluation.parseCommentsJson(text)
             require(parsed.isNotEmpty()) {
-                "El archivo comments.txt no contiene comentarios válidos con formato {\"1\": [...]}."
+                "El archivo comments.json no contiene comentarios válidos con formato {\"1\": [...]}."
             }
             val dir = examImportDir(examId).apply { mkdirs() }
-            File(dir, "comments.txt").writeText(text)
+            File(dir, "comments.json").writeText(text)
+            val legacyTxt = File(dir, "comments.txt")
+            if (legacyTxt.exists()) legacyTxt.delete()
             parsed
         }
+
+    suspend fun clearImportedComments(examId: String) = withContext(Dispatchers.IO) {
+        val dir = examImportDir(examId)
+        File(dir, "comments.json").takeIf { it.exists() }?.delete()
+        File(dir, "comments.txt").takeIf { it.exists() }?.delete()
+    }
 
     suspend fun saveImportedExamFiles(
         examId: String,
@@ -138,7 +160,7 @@ class QuestionBankLoader(private val context: Context) {
         if (!commentsText.isNullOrBlank()) {
             val parsedComments = QuestionEvaluation.parseCommentsJson(commentsText)
             require(parsedComments.isNotEmpty()) {
-                "El archivo comments.txt adjunto no tiene formato válido."
+                "El archivo comments.json adjunto no tiene formato válido."
             }
             hasComments = true
         }
@@ -149,7 +171,7 @@ class QuestionBankLoader(private val context: Context) {
             File(dir, "questions_es.json").writeText(questionsEsJson)
         }
         if (!commentsText.isNullOrBlank()) {
-            File(dir, "comments.txt").writeText(commentsText)
+            File(dir, "comments.json").writeText(commentsText)
         }
 
         summary to hasComments
@@ -181,24 +203,23 @@ class QuestionBankLoader(private val context: Context) {
         }.getOrNull()
     }
 
-    private fun readCommentsText(entry: ExamCatalogEntry): Pair<String?, Boolean> {
-        val overrideFile = importedCommentsFile(entry.id)
-        if (overrideFile.exists()) {
-            return overrideFile.readText() to true
-        }
+    private fun readBundledCommentsMap(entry: ExamCatalogEntry): Map<Int, List<QuestionComment>> {
+        if (entry.isCustom) return emptyMap()
         val candidatePaths = buildList {
             if (!entry.commentsPath.isNullOrBlank()) add(entry.commentsPath)
-            if (entry.id == "ace") add("comments.txt")
-        }
+            if (entry.id == "ace") add("exams/ace/comments.json")
+            if (entry.id == "ace") add("comments.json")
+        }.distinct()
         for (assetPath in candidatePaths) {
             val text = runCatching {
                 context.assets.open(assetPath).bufferedReader().use { it.readText() }
             }.getOrNull()
             if (!text.isNullOrBlank()) {
-                return text to false
+                val parsed = runCatching { QuestionEvaluation.parseCommentsJson(text) }.getOrNull()
+                if (parsed != null) return parsed
             }
         }
-        return null to false
+        return emptyMap()
     }
 
     private fun readUriText(uri: Uri): String =

@@ -9,6 +9,6 @@
     "secondaryLanguage": "ES",
     "questionsPath": "./exams/ace/questions_en.json",
     "questionsEsPath": "./exams/ace/questions_es.json",
-    "commentsPath": "./exams/ace/comments.txt"
+    "commentsPath": "./exams/ace/comments.json"
   }
 ]
