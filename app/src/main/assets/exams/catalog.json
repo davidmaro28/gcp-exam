@@ -22,5 +22,17 @@
     "questionsPath": "exams/gail/questions_en.json",
     "questionsEsPath": "exams/gail/questions_es.json",
     "commentsPath": "exams/gail/comments.json"
+  },
+  {
+    "id": "pde",
+    "shortCode": "PDE",
+    "title": "Professional Data Engineer",
+    "provider": "Google Cloud",
+    "description": "Banco importado con 331 preguntas válidas.",
+    "primaryLanguage": "EN",
+    "secondaryLanguage": "ES",
+    "questionsPath": "exams/pde/questions_en.json",
+    "questionsEsPath": "exams/pde/questions_es.json",
+    "commentsPath": "exams/pde/comments.json"
   }
 ]
