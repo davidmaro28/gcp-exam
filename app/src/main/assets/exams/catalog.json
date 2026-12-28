@@ -10,5 +10,17 @@
     "questionsPath": "exams/ace/questions_en.json",
     "questionsEsPath": "exams/ace/questions_es.json",
     "commentsPath": "exams/ace/comments.json"
+  },
+  {
+    "id": "gail",
+    "shortCode": "GAIL",
+    "title": "Generative AI Leader",
+    "provider": "Google Cloud",
+    "description": "Banco importado con 76 preguntas válidas.",
+    "primaryLanguage": "EN",
+    "secondaryLanguage": "ES",
+    "questionsPath": "exams/gail/questions_en.json",
+    "questionsEsPath": "exams/gail/questions_es.json",
+    "commentsPath": "exams/gail/comments.json"
   }
 ]
