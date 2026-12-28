@@ -1,0 +1,219 @@
+{
+  "entities": {
+    "QuestionProgress": {
+      "title": "QuestionProgress",
+      "description": "Tracks user mastery, failed pool membership, and manual status overrides per exam question.",
+      "type": "object",
+      "properties": {
+        "questionNumber": {
+          "type": "integer",
+          "description": "Original ACE question number from the question bank (1-9999)."
+        },
+        "everFailed": {
+          "type": "boolean",
+          "description": "True if the user failed this question or manually marked it as failed."
+        },
+        "currentStatus": {
+          "type": "string",
+          "enum": ["UNSEEN", "CORRECT", "FAILED"],
+          "description": "Most recent automatic or manually overridden study outcome."
+        },
+        "manualOverride": {
+          "type": "string",
+          "enum": ["NONE", "FORCED_FAILED", "FORCED_CORRECT"],
+          "description": "Explicit user override controlling failed-pool inclusion."
+        },
+        "attempts": {
+          "type": "integer",
+          "description": "Total number of completed attempts for this question."
+        },
+        "correctCount": {
+          "type": "integer",
+          "description": "Total number of correct attempts for this question."
+        },
+        "clientUpdatedAt": {
+          "type": "integer",
+          "description": "Client epoch milliseconds timestamp used for conflict-free offline/cloud LWW sync."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp populated via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp populated via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": [
+        "questionNumber",
+        "everFailed",
+        "currentStatus",
+        "manualOverride",
+        "attempts",
+        "correctCount",
+        "clientUpdatedAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "TestSession": {
+      "title": "TestSession",
+      "description": "Persisted practice or exam session allowing seamless resume across restarts and devices.",
+      "type": "object",
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["PRACTICE", "EXAM"],
+          "description": "Correction timing mode chosen when creating the test."
+        },
+        "poolType": {
+          "type": "string",
+          "enum": ["ALL", "FAILED_ONLY", "UNANSWERED_ONLY"],
+          "description": "Question source pool."
+        },
+        "selectionType": {
+          "type": "string",
+          "enum": ["RANDOM", "ALL_QUESTIONS"],
+          "description": "Selection strategy for the session."
+        },
+        "questionNumbers": {
+          "type": "array",
+          "description": "Ordered list of eligible question numbers included in this session."
+        },
+        "currentIndex": {
+          "type": "integer",
+          "description": "Zero-based index of the current question."
+        },
+        "answersMap": {
+          "type": "object",
+          "description": "Map of questionNumber string to sorted selected answer letters."
+        },
+        "revealedNumbers": {
+          "type": "array",
+          "description": "Question numbers whose community feedback has been revealed in practice mode."
+        },
+        "displayLanguage": {
+          "type": "string",
+          "enum": ["EN", "ES"],
+          "description": "Active display language for the question view."
+        },
+        "completed": {
+          "type": "boolean",
+          "description": "True once the user finishes the session (terminal for updates)."
+        },
+        "clientUpdatedAt": {
+          "type": "integer",
+          "description": "Client epoch milliseconds timestamp used for offline/cloud LWW merge."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp populated via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp populated via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": [
+        "mode",
+        "poolType",
+        "selectionType",
+        "questionNumbers",
+        "currentIndex",
+        "answersMap",
+        "revealedNumbers",
+        "displayLanguage",
+        "completed",
+        "clientUpdatedAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "TranslationReport": {
+      "title": "TranslationReport",
+      "description": "User-submitted report flagging an inaccurate Spanish translation for future correction.",
+      "type": "object",
+      "properties": {
+        "questionNumber": {
+          "type": "integer",
+          "description": "Question number containing the translation issue."
+        },
+        "affectedPart": {
+          "type": "string",
+          "enum": ["QUESTION", "OPTIONS", "BOTH"],
+          "description": "Which portion of the bilingual question has an inaccurate translation."
+        },
+        "userNote": {
+          "type": "string",
+          "description": "Optional note explaining the translation issue."
+        },
+        "questionTextEn": {
+          "type": "string",
+          "description": "Snapshot of the English question text."
+        },
+        "questionTextEs": {
+          "type": "string",
+          "description": "Snapshot of the Spanish question text."
+        },
+        "optionsSnapshotEn": {
+          "type": "string",
+          "description": "Formatted snapshot of English answer choices."
+        },
+        "optionsSnapshotEs": {
+          "type": "string",
+          "description": "Formatted snapshot of Spanish answer choices."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["OPEN", "REVIEWED"],
+          "description": "Review state of the translation report."
+        },
+        "clientUpdatedAt": {
+          "type": "integer",
+          "description": "Client epoch milliseconds timestamp used for offline/cloud LWW merge."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp populated via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp populated via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": [
+        "questionNumber",
+        "affectedPart",
+        "userNote",
+        "questionTextEn",
+        "questionTextEs",
+        "optionsSnapshotEn",
+        "optionsSnapshotEs",
+        "status",
+        "clientUpdatedAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/question_progress/{questionId}": {
+      "schema": { "$ref": "#/entities/QuestionProgress" },
+      "description": "Per-user study progress and manual failed/correct overrides keyed by q_<number>."
+    },
+    "/users/{userId}/active_sessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/TestSession" },
+      "description": "Per-user test sessions synced across devices for seamless continuation."
+    },
+    "/users/{userId}/translation_reports/{reportId}": {
+      "schema": { "$ref": "#/entities/TranslationReport" },
+      "description": "Per-user registry of flagged Spanish translation errors."
+    }
+  }
+}

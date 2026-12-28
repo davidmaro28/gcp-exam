@@ -1,0 +1,217 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global safety net: deny everything not explicitly matched
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidQuestionProgress(data) {
+      return data.questionNumber is int &&
+             data.questionNumber >= 1 &&
+             data.questionNumber <= 9999 &&
+             data.everFailed is bool &&
+             data.currentStatus is string &&
+             data.currentStatus in ['UNSEEN', 'CORRECT', 'FAILED'] &&
+             data.manualOverride is string &&
+             data.manualOverride in ['NONE', 'FORCED_FAILED', 'FORCED_CORRECT'] &&
+             data.attempts is int &&
+             data.attempts >= 0 &&
+             data.attempts <= 100000 &&
+             data.correctCount is int &&
+             data.correctCount >= 0 &&
+             data.correctCount <= 100000 &&
+             data.clientUpdatedAt is int &&
+             data.clientUpdatedAt >= 0 &&
+             data.createdAt is timestamp &&
+             data.createdAt <= request.time &&
+             data.updatedAt is timestamp &&
+             data.updatedAt <= request.time;
+    }
+
+    function isValidTestSession(data) {
+      return data.mode is string &&
+             data.mode in ['PRACTICE', 'EXAM'] &&
+             data.poolType is string &&
+             data.poolType in ['ALL', 'FAILED_ONLY', 'UNANSWERED_ONLY'] &&
+             data.selectionType is string &&
+             data.selectionType in ['RANDOM', 'ALL_QUESTIONS'] &&
+             data.questionNumbers is list &&
+             data.questionNumbers.size() >= 1 &&
+             data.questionNumbers.size() <= 500 &&
+             data.questionNumbers[0] is int &&
+             data.currentIndex is int &&
+             data.currentIndex >= 0 &&
+             data.currentIndex < data.questionNumbers.size() &&
+             data.answersMap is map &&
+             data.answersMap.size() <= 500 &&
+             data.revealedNumbers is list &&
+             data.revealedNumbers.size() <= 500 &&
+             (data.revealedNumbers.size() == 0 || data.revealedNumbers[0] is int) &&
+             data.displayLanguage is string &&
+             data.displayLanguage in ['EN', 'ES'] &&
+             data.completed is bool &&
+             data.clientUpdatedAt is int &&
+             data.clientUpdatedAt >= 0 &&
+             data.createdAt is timestamp &&
+             data.createdAt <= request.time &&
+             data.updatedAt is timestamp &&
+             data.updatedAt <= request.time;
+    }
+
+    function isValidTranslationReport(data) {
+      return data.questionNumber is int &&
+             data.questionNumber >= 1 &&
+             data.questionNumber <= 9999 &&
+             data.affectedPart is string &&
+             data.affectedPart in ['QUESTION', 'OPTIONS', 'BOTH'] &&
+             data.userNote is string &&
+             data.userNote.size() <= 1000 &&
+             data.questionTextEn is string &&
+             data.questionTextEn.size() >= 1 &&
+             data.questionTextEn.size() <= 4000 &&
+             data.questionTextEs is string &&
+             data.questionTextEs.size() >= 1 &&
+             data.questionTextEs.size() <= 4000 &&
+             data.optionsSnapshotEn is string &&
+             data.optionsSnapshotEn.size() <= 6000 &&
+             data.optionsSnapshotEs is string &&
+             data.optionsSnapshotEs.size() <= 6000 &&
+             data.status is string &&
+             data.status in ['OPEN', 'REVIEWED'] &&
+             data.clientUpdatedAt is int &&
+             data.clientUpdatedAt >= 0 &&
+             data.createdAt is timestamp &&
+             data.createdAt <= request.time &&
+             data.updatedAt is timestamp &&
+             data.updatedAt <= request.time;
+    }
+
+    match /users/{userId}/question_progress/{questionId} {
+      allow get: if isOwner(userId) && isValidId(questionId);
+      allow list: if isOwner(userId);
+
+      allow create: if isOwner(userId) &&
+                       isValidId(questionId) &&
+                       incoming().keys().hasAll([
+                         'questionNumber', 'everFailed', 'currentStatus', 'manualOverride',
+                         'attempts', 'correctCount', 'clientUpdatedAt', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'questionNumber', 'everFailed', 'currentStatus', 'manualOverride',
+                         'attempts', 'correctCount', 'clientUpdatedAt', 'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidQuestionProgress(incoming());
+
+      allow update: if isOwner(userId) &&
+                       isValidId(questionId) &&
+                       isValidQuestionProgress(incoming()) &&
+                       incoming().questionNumber == existing().questionNumber &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'everFailed', 'currentStatus', 'manualOverride',
+                         'attempts', 'correctCount', 'clientUpdatedAt', 'updatedAt'
+                       ]);
+
+      allow delete: if isOwner(userId) && isValidId(questionId);
+    }
+
+    match /users/{userId}/active_sessions/{sessionId} {
+      allow get: if isOwner(userId) && isValidId(sessionId);
+      allow list: if isOwner(userId);
+
+      allow create: if isOwner(userId) &&
+                       isValidId(sessionId) &&
+                       incoming().keys().hasAll([
+                         'mode', 'poolType', 'selectionType', 'questionNumbers',
+                         'currentIndex', 'answersMap', 'revealedNumbers',
+                         'displayLanguage', 'completed', 'clientUpdatedAt', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'mode', 'poolType', 'selectionType', 'questionNumbers',
+                         'currentIndex', 'answersMap', 'revealedNumbers',
+                         'displayLanguage', 'completed', 'clientUpdatedAt', 'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidTestSession(incoming());
+
+      // Terminal state locking: once completed == true, no further updates are permitted
+      allow update: if isOwner(userId) &&
+                       isValidId(sessionId) &&
+                       isValidTestSession(incoming()) &&
+                       existing().completed == false &&
+                       incoming().mode == existing().mode &&
+                       incoming().poolType == existing().poolType &&
+                       incoming().selectionType == existing().selectionType &&
+                       incoming().questionNumbers == existing().questionNumbers &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'currentIndex', 'answersMap', 'revealedNumbers',
+                         'displayLanguage', 'completed', 'clientUpdatedAt', 'updatedAt'
+                       ]);
+
+      allow delete: if isOwner(userId) && isValidId(sessionId);
+    }
+
+    match /users/{userId}/translation_reports/{reportId} {
+      allow get: if isOwner(userId) && isValidId(reportId);
+      allow list: if isOwner(userId);
+
+      allow create: if isOwner(userId) &&
+                       isValidId(reportId) &&
+                       incoming().keys().hasAll([
+                         'questionNumber', 'affectedPart', 'userNote',
+                         'questionTextEn', 'questionTextEs', 'optionsSnapshotEn', 'optionsSnapshotEs',
+                         'status', 'clientUpdatedAt', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'questionNumber', 'affectedPart', 'userNote',
+                         'questionTextEn', 'questionTextEs', 'optionsSnapshotEn', 'optionsSnapshotEs',
+                         'status', 'clientUpdatedAt', 'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidTranslationReport(incoming());
+
+      // Action-based update with terminal state locking on status == 'REVIEWED'
+      allow update: if isOwner(userId) &&
+                       isValidId(reportId) &&
+                       isValidTranslationReport(incoming()) &&
+                       existing().status == 'OPEN' &&
+                       incoming().questionNumber == existing().questionNumber &&
+                       incoming().questionTextEn == existing().questionTextEn &&
+                       incoming().questionTextEs == existing().questionTextEs &&
+                       incoming().optionsSnapshotEn == existing().optionsSnapshotEn &&
+                       incoming().optionsSnapshotEs == existing().optionsSnapshotEs &&
+                       incoming().createdAt == existing().createdAt && (
+                         (incoming().status == 'OPEN' &&
+                          incoming().diff(existing()).affectedKeys().hasOnly([
+                            'affectedPart', 'userNote', 'clientUpdatedAt', 'updatedAt'
+                          ])) ||
+                         (incoming().status == 'REVIEWED' &&
+                          incoming().diff(existing()).affectedKeys().hasOnly([
+                            'status', 'clientUpdatedAt', 'updatedAt'
+                          ]))
+                       );
+
+      allow delete: if isOwner(userId) && isValidId(reportId);
+    }
+  }
+}

@@ -1,0 +1,27 @@
+<resources>
+    <string name="app_name">ACE Exam</string>
+    <string name="app_subtitle">Google Associate Cloud Engineer</string>
+    <string name="home_resume_title">Sesión en curso</string>
+    <string name="home_resume_cta">Continuar donde lo dejé</string>
+    <string name="home_new_test_cta">Configurar nuevo test</string>
+    <string name="home_translations_action">Registro de traducciones</string>
+    <string name="home_sync_action">Sincronización Google</string>
+    <string name="mode_practice">Modo Práctica</string>
+    <string name="mode_exam">Modo Examen</string>
+    <string name="pool_all">Todo el banco</string>
+    <string name="pool_failed">Solo falladas</string>
+    <string name="pool_unanswered">Solo no contestadas</string>
+    <string name="config_only_unanswered_label">Solo no contestadas aún</string>
+    <string name="selection_random">Selección aleatoria</string>
+    <string name="selection_all">Todas las preguntas</string>
+    <string name="mark_failed">Marcar como fallida</string>
+    <string name="mark_correct">Marcar como correcta</string>
+    <string name="report_translation">Reportar traducción</string>
+    <string name="check_answer">Comprobar respuesta</string>
+    <string name="next_question">Siguiente</string>
+    <string name="prev_question">Anterior</string>
+    <string name="finish_exam">Finalizar examen</string>
+    <string name="sign_in_google">Conectar con Google</string>
+    <string name="sign_out_google">Cerrar sesión</string>
+    <string name="sync_now">Sincronizar ahora</string>
+</resources>
