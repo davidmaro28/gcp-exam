@@ -307,7 +307,7 @@ class AceQuestionBankTest {
     }
 
     @Test
-    fun `github pr contributor sanitizes branch names, parses repo slugs, and merges catalog json`() {
+    fun `github pr contributor sanitizes branch names and merges catalog json`() {
         assertEquals(
             "professional-cloud-architect-es",
             GitHubExamContributor.sanitizeBranchName("  Professional Cloud Architect (ES)!! "),
@@ -317,11 +317,6 @@ class AceQuestionBankTest {
             GitHubExamContributor.sanitizeBranchName("Diseño Arquitectura / GCP"),
         )
         assertEquals("nuevo-examen", GitHubExamContributor.sanitizeBranchName("   ///   "))
-
-        val parsed = GitHubExamContributor.parseRepoSlug("https://github.com/davidmaro28/ace-prep.git")
-        assertEquals("davidmaro28", parsed.owner)
-        assertEquals("ace-prep", parsed.repo)
-        assertEquals("davidmaro28/ace-prep", parsed.fullSlug)
 
         val existingCatalog = """
             [

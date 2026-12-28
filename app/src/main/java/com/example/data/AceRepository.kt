@@ -407,19 +407,16 @@ class AceRepository(
         }
     }
 
-    fun getSavedGitHubRepo(): String = gitHubContributor.getSavedRepoSlug()
-
     suspend fun submitExamPullRequest(
         examId: String,
-        repoSlug: String,
         branchName: String,
         githubToken: String,
+        entryOverride: ExamCatalogEntry? = null,
     ): Result<GitHubPrResult> {
-        val entry = availableExams.value.firstOrNull { it.id == examId }
+        val entry = entryOverride ?: findExamEntryForContribution(examId)
             ?: return Result.failure(IllegalStateException("No se encontró el examen '$examId'."))
         return gitHubContributor.submitExamPullRequest(
             entry = entry,
-            repoSlugInput = repoSlug,
             branchNameInput = branchName,
             githubToken = githubToken,
         )
@@ -429,11 +426,38 @@ class AceRepository(
         examId: String,
         branchName: String,
     ): Result<File> {
-        val entry = availableExams.value.firstOrNull { it.id == examId }
+        val entry = findExamEntryForContribution(examId)
             ?: return Result.failure(IllegalStateException("No se encontró el examen '$examId'."))
         return gitHubContributor.exportPrBundleZip(
             entry = entry,
             branchNameInput = branchName,
+        )
+    }
+
+    private suspend fun findExamEntryForContribution(examId: String): ExamCatalogEntry? {
+        availableExams.value.firstOrNull { it.id == examId }?.let { cached ->
+            return cached.copy(
+                hasImportedCommentsOverride = loader.importedCommentsFile(examId).exists()
+            )
+        }
+        val bundled = _bundledCatalog.value.ifEmpty { loader.loadBundledCatalog() }
+        bundled.firstOrNull { it.id == examId }?.let { b ->
+            return b.copy(hasImportedCommentsOverride = loader.importedCommentsFile(examId).exists())
+        }
+        val c = dao.getCustomExamsOnce().firstOrNull { it.examId == examId } ?: return null
+        return ExamCatalogEntry(
+            id = c.examId,
+            shortCode = c.shortCode,
+            title = c.title,
+            provider = c.provider,
+            description = c.description,
+            primaryLanguage = c.primaryLanguage,
+            secondaryLanguage = c.secondaryLanguage,
+            questionsPath = loader.importedQuestionsFile(c.examId).absolutePath,
+            questionsEsPath = if (c.hasEsTranslation) loader.importedQuestionsEsFile(c.examId).absolutePath else null,
+            commentsPath = if (c.hasCommentsFile) loader.importedCommentsFile(c.examId).absolutePath else null,
+            isCustom = true,
+            hasImportedCommentsOverride = loader.importedCommentsFile(c.examId).exists(),
         )
     }
 

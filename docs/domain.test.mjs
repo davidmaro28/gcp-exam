@@ -22,7 +22,6 @@ import {
   buildPrBundleEntries,
   buildZipBytes,
   mergeCatalogJson,
-  parseRepoSlug,
   sanitizeBranchName,
 } from './github-pr.js';
 
@@ -133,13 +132,6 @@ test('github-pr helpers sanitize branches, merge catalogs cleanly, and build val
   assert.equal(sanitizeBranchName('  Professional Cloud Architect (ES)! '), 'professional-cloud-architect-es');
   assert.equal(sanitizeBranchName('Diseño / GCP'), 'diseno-gcp');
   assert.equal(sanitizeBranchName('///'), 'nuevo-examen');
-
-  assert.deepEqual(parseRepoSlug('https://github.com/davidmaro28/ace-prep.git'), {
-    owner: 'davidmaro28',
-    repo: 'ace-prep',
-    fullSlug: 'davidmaro28/ace-prep',
-  });
-  assert.throws(() => parseRepoSlug('davidmaro28/'));
 
   const baseCatalog = JSON.stringify([
     {

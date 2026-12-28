@@ -1,21 +1,5 @@
-export const DEFAULT_REPO_HINT = 'davidmaro28/';
-
-const REPO_REGEX = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
-
-export function parseRepoSlug(raw) {
-  const cleaned = String(raw || '')
-    .trim()
-    .replace(/^https?:\/\/github\.com\//i, '')
-    .replace(/\.git$/i, '')
-    .replace(/^\/+|\/+$/g, '');
-  if (!REPO_REGEX.test(cleaned)) {
-    throw new Error(
-      "Escribe el repositorio destino con formato 'usuario/repositorio' (ej. davidmaro28/mi-repo)."
-    );
-  }
-  const [owner, repo] = cleaned.split('/', 2);
-  return { owner, repo, fullSlug: `${owner}/${repo}` };
-}
+const FIXED_TARGET_REPO_SLUG = 'davidmaro28/gcp-exam';
+const FIXED_TARGET_REPO_NAME = 'gcp-exam';
 
 export function sanitizeBranchName(raw) {
   const normalized = String(raw || '')
@@ -346,13 +330,11 @@ function sleep(ms) {
 export async function submitExamPullRequest({
   entry,
   files,
-  repoSlugInput,
   branchNameInput,
   githubToken,
   targetBaseBranch = 'main',
   onStatus = () => {},
 }) {
-  const cleanRepo = parseRepoSlug(repoSlugInput);
   const cleanToken = String(githubToken || '').trim();
   if (!cleanToken) {
     throw new Error('Introduce tu token personal de GitHub para crear la rama y abrir la PR.');
@@ -360,15 +342,15 @@ export async function submitExamPullRequest({
 
   const desiredBranch = sanitizeBranchName(branchNameInput || entry.title || entry.id);
 
-  onStatus('Verificando usuario y permisos del repositorio…');
+  onStatus('Verificando usuario y permisos de GitHub…');
   const userObj = await githubRequest('GET', '/user', cleanToken);
   const userLogin = String(userObj?.login || '').trim();
   if (!userLogin) throw new Error('No se pudo verificar el usuario autenticado en GitHub.');
 
-  const repoObj = await githubRequest('GET', `/repos/${cleanRepo.fullSlug}`, cleanToken);
+  const repoObj = await githubRequest('GET', `/repos/${FIXED_TARGET_REPO_SLUG}`, cleanToken);
   const hasPushAccess = repoObj?.permissions?.push === true;
   const baseBranch = await resolveBaseBranch(
-    cleanRepo.fullSlug,
+    FIXED_TARGET_REPO_SLUG,
     targetBaseBranch,
     repoObj?.default_branch || 'main',
     cleanToken
@@ -376,18 +358,18 @@ export async function submitExamPullRequest({
 
   const upstreamRef = await githubRequest(
     'GET',
-    `/repos/${cleanRepo.fullSlug}/git/ref/heads/${encodeURIComponent(baseBranch)}`,
+    `/repos/${FIXED_TARGET_REPO_SLUG}/git/ref/heads/${encodeURIComponent(baseBranch)}`,
     cleanToken
   );
   const baseCommitSha = upstreamRef.object.sha;
   const baseCommitObj = await githubRequest(
     'GET',
-    `/repos/${cleanRepo.fullSlug}/git/commits/${baseCommitSha}`,
+    `/repos/${FIXED_TARGET_REPO_SLUG}/git/commits/${baseCommitSha}`,
     cleanToken
   );
   const baseTreeSha = baseCommitObj.tree.sha;
 
-  let pushRepoSlug = cleanRepo.fullSlug;
+  let pushRepoSlug = FIXED_TARGET_REPO_SLUG;
   let usedFork = false;
   let pushBaseCommitSha = baseCommitSha;
   let pushBaseTreeSha = baseTreeSha;
@@ -395,10 +377,10 @@ export async function submitExamPullRequest({
   if (!hasPushAccess) {
     usedFork = true;
     onStatus('Preparando fork automático para contribuir sin permisos de escritura…');
-    const forkObj = await githubRequest('POST', `/repos/${cleanRepo.fullSlug}/forks`, cleanToken, {
+    const forkObj = await githubRequest('POST', `/repos/${FIXED_TARGET_REPO_SLUG}/forks`, cleanToken, {
       default_branch_only: true,
     });
-    pushRepoSlug = forkObj?.full_name || `${userLogin}/${cleanRepo.repo}`;
+    pushRepoSlug = forkObj?.full_name || `${userLogin}/${FIXED_TARGET_REPO_NAME}`;
 
     let forkReady = false;
     for (let attempt = 0; attempt < 10; attempt++) {
@@ -425,13 +407,13 @@ export async function submitExamPullRequest({
 
   onStatus('Actualizando catalog.json y subiendo archivos del examen…');
   const upstreamWebCatalog = await fetchRepoFileTextOrNull(
-    cleanRepo.fullSlug,
+    FIXED_TARGET_REPO_SLUG,
     'docs/exams/catalog.json',
     baseBranch,
     cleanToken
   );
   const upstreamAndroidCatalog = await fetchRepoFileTextOrNull(
-    cleanRepo.fullSlug,
+    FIXED_TARGET_REPO_SLUG,
     'app/src/main/assets/exams/catalog.json',
     baseBranch,
     cleanToken
@@ -515,7 +497,7 @@ export async function submitExamPullRequest({
     'Al aprobar y hacer merge de esta PR en `main`, el examen quedará disponible automáticamente para todos en GitHub Pages y en la próxima compilación de Android.',
   ].join('\n');
 
-  const prObj = await githubRequest('POST', `/repos/${cleanRepo.fullSlug}/pulls`, cleanToken, {
+  const prObj = await githubRequest('POST', `/repos/${FIXED_TARGET_REPO_SLUG}/pulls`, cleanToken, {
     title: `Nuevo examen: ${entry.title} (${entry.shortCode || entry.id.toUpperCase()})`,
     head: prHead,
     base: baseBranch,
@@ -526,7 +508,6 @@ export async function submitExamPullRequest({
     pullRequestUrl: prObj.html_url,
     pullRequestNumber: prObj.number,
     branchName: finalBranch,
-    targetRepo: cleanRepo.fullSlug,
     usedFork,
   };
 }

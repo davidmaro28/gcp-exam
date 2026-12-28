@@ -81,13 +81,13 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.remote.GitHubExamContributor
 import com.example.model.ExamCatalogEntry
+import com.example.ui.components.ImportCommentsWithPrDialog
+import com.example.ui.components.PrInlineSection
+import com.example.ui.components.PrSubmissionFeedbackSection
 import com.example.ui.theme.MonoBadgeTextStyle
 import com.example.ui.viewmodel.ExamHubCardItem
 import com.example.ui.viewmodel.ExamsHubUiState
@@ -101,7 +101,14 @@ fun ExamsHubScreen(
     uiState: ExamsHubUiState,
     currentUser: FirebaseUser?,
     onSelectExam: (String) -> Unit,
-    onImportCommentsForExam: (String, Uri) -> Unit,
+    onImportCommentsForExam: (
+        examId: String,
+        uri: Uri,
+        sendPr: Boolean,
+        branchName: String,
+        token: String,
+        onLocalOnlyDone: () -> Unit,
+    ) -> Unit,
     onClearLocalCommentsForExam: (String) -> Unit,
     onImportCustomExam: (
         title: String,
@@ -111,10 +118,13 @@ fun ExamsHubScreen(
         questionsUri: Uri,
         questionsEsUri: Uri?,
         commentsUri: Uri?,
-        onDone: () -> Unit,
+        sendPr: Boolean,
+        branchName: String,
+        token: String,
+        onLocalOnlyDone: () -> Unit,
     ) -> Unit,
     onDeleteCustomExam: (String) -> Unit,
-    onSubmitExamPullRequest: (examId: String, repoSlug: String, branchName: String, token: String) -> Unit,
+    onSubmitExamPullRequest: (examId: String, branchName: String, token: String) -> Unit,
     onExportExamPrZip: (examId: String, branchName: String, onReady: (File) -> Unit) -> Unit,
     onResetPrSubmissionState: () -> Unit,
     onClearMessages: () -> Unit,
@@ -122,21 +132,10 @@ fun ExamsHubScreen(
 ) {
     val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
-    var commentsTargetExamId by remember { mutableStateOf<String?>(null) }
-    var warnCommentsTarget by remember { mutableStateOf<ExamHubCardItem?>(null) }
+    var commentsDialogTarget by remember { mutableStateOf<ExamHubCardItem?>(null) }
     var showImportExamDialog by remember { mutableStateOf(false) }
     var deleteTargetExam by remember { mutableStateOf<ExamHubCardItem?>(null) }
     var sharePrTarget by remember { mutableStateOf<ExamHubCardItem?>(null) }
-
-    val commentsPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument(),
-    ) { uri ->
-        val targetId = commentsTargetExamId
-        commentsTargetExamId = null
-        if (uri != null && !targetId.isNullOrBlank()) {
-            onImportCommentsForExam(targetId, uri)
-        }
-    }
 
     LaunchedEffect(uiState.statusMessage, uiState.errorMessage) {
         val msg = uiState.errorMessage ?: uiState.statusMessage
@@ -194,7 +193,10 @@ fun ExamsHubScreen(
         },
         floatingActionButton = {
             ExtendedFloatingActionButton(
-                onClick = { showImportExamDialog = true },
+                onClick = {
+                    onResetPrSubmissionState()
+                    showImportExamDialog = true
+                },
                 icon = { Icon(Icons.Outlined.Add, contentDescription = null) },
                 text = { Text("Añadir examen (JSON)") },
                 modifier = Modifier.testTag("import_exam_button"),
@@ -281,16 +283,8 @@ fun ExamsHubScreen(
                             item = item,
                             onOpen = { onSelectExam(item.entry.id) },
                             onImportComments = {
-                                val alreadyHasComments =
-                                    !item.entry.commentsPath.isNullOrBlank() || item.entry.hasImportedCommentsOverride
-                                if (alreadyHasComments) {
-                                    warnCommentsTarget = item
-                                } else {
-                                    commentsTargetExamId = item.entry.id
-                                    commentsPicker.launch(
-                                        arrayOf("application/json", "text/plain", "*/*")
-                                    )
-                                }
+                                onResetPrSubmissionState()
+                                commentsDialogTarget = item
                             },
                             onClearLocalComments = { onClearLocalCommentsForExam(item.entry.id) },
                             onSharePr = {
@@ -308,54 +302,55 @@ fun ExamsHubScreen(
     if (showImportExamDialog) {
         ImportCustomExamDialog(
             isBusy = uiState.isBusy,
-            onDismiss = { showImportExamDialog = false },
-            onSubmit = { title, code, provider, desc, qUri, qEsUri, cUri ->
-                onImportCustomExam(title, code, provider, desc, qUri, qEsUri, cUri) {
+            prSubmissionState = uiState.prSubmissionState,
+            onDismiss = {
+                onResetPrSubmissionState()
+                showImportExamDialog = false
+            },
+            onSubmit = { title, code, provider, desc, qUri, qEsUri, cUri, sendPr, branchName, token ->
+                onImportCustomExam(
+                    title,
+                    code,
+                    provider,
+                    desc,
+                    qUri,
+                    qEsUri,
+                    cUri,
+                    sendPr,
+                    branchName,
+                    token,
+                ) {
                     showImportExamDialog = false
                 }
             },
         )
     }
 
-    warnCommentsTarget?.let { target ->
-        AlertDialog(
-            onDismissRequest = { warnCommentsTarget = null },
-            icon = {
-                Icon(
-                    imageVector = Icons.Outlined.WarningAmber,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.tertiary,
-                )
-            },
-            title = { Text("¿Añadir comentarios localmente?") },
-            text = {
-                Text(
-                    "'${target.entry.title}' ya tiene comentarios cargados. " +
-                        "El JSON que añadas se guardará únicamente en local en este dispositivo para evitar conflictos o inutilizar los comentarios compartidos."
-                )
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        val examId = target.entry.id
-                        warnCommentsTarget = null
-                        commentsTargetExamId = examId
-                        commentsPicker.launch(
-                            arrayOf("application/json", "text/plain", "*/*")
-                        )
-                    },
-                    modifier = Modifier.heightIn(min = 48.dp),
+    commentsDialogTarget?.let { target ->
+        val alreadyHasComments =
+            !target.entry.commentsPath.isNullOrBlank() || target.entry.hasImportedCommentsOverride
+        ImportCommentsWithPrDialog(
+            examTitle = target.entry.title,
+            defaultBranchSeed = target.entry.title.ifBlank { target.entry.id },
+            alreadyHasComments = alreadyHasComments,
+            existingWarningDetail = "'${target.entry.title}' ya tiene comentarios cargados. " +
+                "Si los añades sin PR se guardarán únicamente en local para no entrar en conflicto con los compartidos.",
+            prSubmissionState = uiState.prSubmissionState,
+            isBusy = uiState.isBusy,
+            onSubmit = { uri, sendPr, branchName, token ->
+                onImportCommentsForExam(
+                    target.entry.id,
+                    uri,
+                    sendPr,
+                    branchName,
+                    token,
                 ) {
-                    Text("Elegir JSON")
+                    commentsDialogTarget = null
                 }
             },
-            dismissButton = {
-                TextButton(
-                    onClick = { warnCommentsTarget = null },
-                    modifier = Modifier.heightIn(min = 48.dp),
-                ) {
-                    Text("Cancelar")
-                }
+            onDismiss = {
+                onResetPrSubmissionState()
+                commentsDialogTarget = null
             },
         )
     }
@@ -391,11 +386,10 @@ fun ExamsHubScreen(
     sharePrTarget?.let { target ->
         ShareExamPrDialog(
             entry = target.entry,
-            initialRepoSlug = uiState.savedGitHubRepo,
             prSubmissionState = uiState.prSubmissionState,
             isBusy = uiState.isBusy,
-            onSubmitPr = { repoSlug, branchName, token ->
-                onSubmitExamPullRequest(target.entry.id, repoSlug, branchName, token)
+            onSubmitPr = { branchName, token ->
+                onSubmitExamPullRequest(target.entry.id, branchName, token)
             },
             onExportZip = { branchName ->
                 onExportExamPrZip(target.entry.id, branchName) { zipFile ->
@@ -641,7 +635,7 @@ private fun ExamHubCard(
                             modifier = Modifier.size(16.dp),
                         )
                         Text(
-                            text = "Aviso: ya existen comentarios. Si añades un JSON será únicamente en local (este dispositivo).",
+                            text = "Aviso: ya existen comentarios. Si añades un JSON sin PR será únicamente en local (este dispositivo).",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onTertiaryContainer,
                         )
@@ -722,28 +716,26 @@ private fun ExamHubCard(
 @Composable
 private fun ShareExamPrDialog(
     entry: ExamCatalogEntry,
-    initialRepoSlug: String,
     prSubmissionState: PrSubmissionState,
     isBusy: Boolean,
-    onSubmitPr: (repoSlug: String, branchName: String, token: String) -> Unit,
+    onSubmitPr: (branchName: String, token: String) -> Unit,
     onExportZip: (branchName: String) -> Unit,
     onOpenPrUrl: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    var repoSlug by remember(entry.id, initialRepoSlug) { mutableStateOf(initialRepoSlug) }
     var branchName by remember(entry.id) {
         mutableStateOf(GitHubExamContributor.sanitizeBranchName(entry.title.ifBlank { entry.id }))
     }
     var githubToken by remember(entry.id) { mutableStateOf("") }
-    var showToken by remember { mutableStateOf(false) }
 
     val sanitizedBranchPreview = GitHubExamContributor.sanitizeBranchName(
         branchName.ifBlank { entry.title.ifBlank { entry.id } }
     )
     val isSubmitting = prSubmissionState is PrSubmissionState.Submitting
+    val isSuccess = prSubmissionState is PrSubmissionState.Success
     val canSubmitPr = !isSubmitting &&
+        !isSuccess &&
         !isBusy &&
-        repoSlug.isNotBlank() &&
         sanitizedBranchPreview.isNotBlank() &&
         githubToken.isNotBlank()
 
@@ -761,146 +753,27 @@ private fun ShareExamPrDialog(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Text(
-                    text = "Crea automáticamente una rama para '${entry.title}' y abre una Pull Request hacia main pendiente de validación (actualiza docs/, Android assets y catalog.json).",
+                    text = "Crea automáticamente una rama para '${entry.title}' y abre una Pull Request hacia main pendiente de validación.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
 
-                OutlinedTextField(
-                    value = repoSlug,
-                    onValueChange = { if (it.length <= 120) repoSlug = it },
-                    label = { Text("Repositorio destino (owner/repo) *") },
-                    placeholder = { Text("davidmaro28/tu-repositorio") },
-                    singleLine = true,
-                    enabled = !isSubmitting,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("pr_repo_input"),
+                PrInlineSection(
+                    sendPr = true,
+                    onSendPrChange = {},
+                    branchName = branchName,
+                    onBranchNameChange = { branchName = it },
+                    defaultBranchSource = entry.title.ifBlank { entry.id },
+                    githubToken = githubToken,
+                    onGithubTokenChange = { githubToken = it },
+                    isSubmitting = isSubmitting || isSuccess,
+                    localOnlyNotice = "",
                 )
 
-                OutlinedTextField(
-                    value = branchName,
-                    onValueChange = { if (it.length <= 60) branchName = it },
-                    label = { Text("Nombre de la rama *") },
-                    supportingText = {
-                        Text("Rama final: $sanitizedBranchPreview → main")
-                    },
-                    singleLine = true,
-                    enabled = !isSubmitting,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("pr_branch_input"),
+                PrSubmissionFeedbackSection(
+                    prSubmissionState = prSubmissionState,
+                    onOpenPrUrl = onOpenPrUrl,
                 )
-
-                OutlinedTextField(
-                    value = githubToken,
-                    onValueChange = { githubToken = it },
-                    label = { Text("Token personal GitHub (PAT)") },
-                    placeholder = { Text("github_pat_... o ghp_...") },
-                    supportingText = {
-                        Text("Permisos: Contents (Read & write) y Pull requests (Read & write). Solo se usa en memoria y nunca se guarda.")
-                    },
-                    singleLine = true,
-                    enabled = !isSubmitting,
-                    visualTransformation = if (showToken) {
-                        VisualTransformation.None
-                    } else {
-                        PasswordVisualTransformation()
-                    },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                    trailingIcon = {
-                        IconButton(onClick = { showToken = !showToken }) {
-                            Icon(
-                                imageVector = if (showToken) {
-                                    Icons.Outlined.VisibilityOff
-                                } else {
-                                    Icons.Outlined.Visibility
-                                },
-                                contentDescription = if (showToken) "Ocultar token" else "Mostrar token",
-                            )
-                        }
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("pr_token_input"),
-                )
-
-                when (prSubmissionState) {
-                    is PrSubmissionState.Submitting -> {
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                            Text(
-                                text = "Creando rama '$sanitizedBranchPreview' y abriendo PR...",
-                                style = MaterialTheme.typography.bodySmall,
-                            )
-                        }
-                    }
-
-                    is PrSubmissionState.Error -> {
-                        Surface(
-                            shape = MaterialTheme.shapes.small,
-                            color = MaterialTheme.colorScheme.errorContainer,
-                        ) {
-                            Text(
-                                text = prSubmissionState.message,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onErrorContainer,
-                                modifier = Modifier.padding(10.dp),
-                            )
-                        }
-                    }
-
-                    is PrSubmissionState.Success -> {
-                        val res = prSubmissionState.result
-                        Surface(
-                            shape = MaterialTheme.shapes.small,
-                            color = MaterialTheme.colorScheme.secondaryContainer,
-                            border = BorderStroke(
-                                1.dp,
-                                MaterialTheme.colorScheme.secondary.copy(alpha = 0.4f),
-                            ),
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(12.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                Text(
-                                    text = "PR #${res.pullRequestNumber} lista en '${res.branchName}'",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                )
-                                Text(
-                                    text = if (res.usedFork) {
-                                        "Se creó un fork automático y la Pull Request quedó abierta hacia ${res.targetRepo} (main)."
-                                    } else {
-                                        "Pull Request abierta en ${res.targetRepo} pendiente de tu validación en main."
-                                    },
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                )
-                                Button(
-                                    onClick = { onOpenPrUrl(res.pullRequestUrl) },
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .heightIn(min = 48.dp),
-                                ) {
-                                    Text("Abrir PR #${res.pullRequestNumber}")
-                                    Spacer(Modifier.width(6.dp))
-                                    Icon(
-                                        imageVector = Icons.AutoMirrored.Outlined.OpenInNew,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(16.dp),
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    PrSubmissionState.Idle -> Unit
-                }
 
                 OutlinedButton(
                     onClick = { onExportZip(sanitizedBranchPreview) },
@@ -921,23 +794,34 @@ private fun ShareExamPrDialog(
             }
         },
         confirmButton = {
-            Button(
-                onClick = { onSubmitPr(repoSlug, sanitizedBranchPreview, githubToken) },
-                enabled = canSubmitPr,
-                modifier = Modifier
-                    .heightIn(min = 48.dp)
-                    .testTag("pr_submit_button"),
-            ) {
-                Text("Crear rama y abrir PR")
+            if (isSuccess) {
+                Button(
+                    onClick = onDismiss,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text("Listo")
+                }
+            } else {
+                Button(
+                    onClick = { onSubmitPr(sanitizedBranchPreview, githubToken) },
+                    enabled = canSubmitPr,
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("pr_submit_button"),
+                ) {
+                    Text("Crear rama y abrir PR")
+                }
             }
         },
         dismissButton = {
-            TextButton(
-                onClick = onDismiss,
-                enabled = !isSubmitting,
-                modifier = Modifier.heightIn(min = 48.dp),
-            ) {
-                Text("Cerrar")
+            if (!isSuccess) {
+                TextButton(
+                    onClick = onDismiss,
+                    enabled = !isSubmitting,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text("Cerrar")
+                }
             }
         },
     )
@@ -946,6 +830,7 @@ private fun ShareExamPrDialog(
 @Composable
 private fun ImportCustomExamDialog(
     isBusy: Boolean,
+    prSubmissionState: PrSubmissionState,
     onDismiss: () -> Unit,
     onSubmit: (
         title: String,
@@ -955,8 +840,12 @@ private fun ImportCustomExamDialog(
         questionsUri: Uri,
         questionsEsUri: Uri?,
         commentsUri: Uri?,
+        sendPr: Boolean,
+        branchName: String,
+        token: String,
     ) -> Unit,
 ) {
+    val context = LocalContext.current
     var title by remember { mutableStateOf("") }
     var shortCode by remember { mutableStateOf("") }
     var provider by remember { mutableStateOf("Google Cloud") }
@@ -964,6 +853,11 @@ private fun ImportCustomExamDialog(
     var questionsUri by remember { mutableStateOf<Uri?>(null) }
     var questionsEsUri by remember { mutableStateOf<Uri?>(null) }
     var commentsUri by remember { mutableStateOf<Uri?>(null) }
+
+    var sendPr by remember { mutableStateOf(false) }
+    var branchName by remember { mutableStateOf("") }
+    var branchEdited by remember { mutableStateOf(false) }
+    var githubToken by remember { mutableStateOf("") }
 
     val pickQuestions = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
@@ -977,10 +871,21 @@ private fun ImportCustomExamDialog(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri -> if (uri != null) commentsUri = uri }
 
-    val canSubmit = !isBusy && title.isNotBlank() && questionsUri != null
+    val effectiveBranchSeed = title.ifBlank { shortCode.ifBlank { "nuevo-examen" } }
+    val cleanBranch = GitHubExamContributor.sanitizeBranchName(
+        if (branchEdited) branchName.ifBlank { effectiveBranchSeed } else effectiveBranchSeed
+    )
+    val isSubmitting = prSubmissionState is PrSubmissionState.Submitting
+    val isSuccess = prSubmissionState is PrSubmissionState.Success
+    val canSubmit = !isBusy &&
+        !isSubmitting &&
+        !isSuccess &&
+        title.isNotBlank() &&
+        questionsUri != null &&
+        (!sendPr || (cleanBranch.isNotBlank() && githubToken.isNotBlank()))
 
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!isSubmitting) onDismiss() },
         title = {
             Text(
                 text = "Importar nuevo examen",
@@ -999,10 +904,18 @@ private fun ImportCustomExamDialog(
                 )
                 OutlinedTextField(
                     value = title,
-                    onValueChange = { if (it.length <= 80) title = it },
+                    onValueChange = { next ->
+                        if (next.length <= 80) {
+                            title = next
+                            if (!branchEdited) {
+                                branchName = GitHubExamContributor.sanitizeBranchName(next)
+                            }
+                        }
+                    },
                     label = { Text("Nombre del examen *") },
                     placeholder = { Text("Ej. Professional Cloud Architect") },
                     singleLine = true,
+                    enabled = !isSubmitting && !isSuccess,
                     modifier = Modifier.fillMaxWidth(),
                 )
                 Row(
@@ -1015,6 +928,7 @@ private fun ImportCustomExamDialog(
                         label = { Text("Siglas") },
                         placeholder = { Text("PCA") },
                         singleLine = true,
+                        enabled = !isSubmitting && !isSuccess,
                         modifier = Modifier.weight(1f),
                     )
                     OutlinedTextField(
@@ -1022,6 +936,7 @@ private fun ImportCustomExamDialog(
                         onValueChange = { if (it.length <= 40) provider = it },
                         label = { Text("Proveedor") },
                         singleLine = true,
+                        enabled = !isSubmitting && !isSuccess,
                         modifier = Modifier.weight(1.4f),
                     )
                 }
@@ -1030,11 +945,13 @@ private fun ImportCustomExamDialog(
                     onValueChange = { if (it.length <= 160) description = it },
                     label = { Text("Descripción (opcional)") },
                     maxLines = 2,
+                    enabled = !isSubmitting && !isSuccess,
                     modifier = Modifier.fillMaxWidth(),
                 )
 
                 OutlinedButton(
                     onClick = { pickQuestions.launch(arrayOf("application/json", "text/plain", "*/*")) },
+                    enabled = !isSubmitting && !isSuccess,
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(min = 48.dp),
@@ -1049,6 +966,7 @@ private fun ImportCustomExamDialog(
 
                 OutlinedButton(
                     onClick = { pickQuestionsEs.launch(arrayOf("application/json", "text/plain", "*/*")) },
+                    enabled = !isSubmitting && !isSuccess,
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(min = 48.dp),
@@ -1063,6 +981,7 @@ private fun ImportCustomExamDialog(
 
                 OutlinedButton(
                     onClick = { pickComments.launch(arrayOf("application/json", "text/plain", "*/*")) },
+                    enabled = !isSubmitting && !isSuccess,
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(min = 48.dp),
@@ -1074,31 +993,78 @@ private fun ImportCustomExamDialog(
                         modifier = Modifier.weight(1f),
                     )
                 }
+
+                PrInlineSection(
+                    sendPr = sendPr,
+                    onSendPrChange = { sendPr = it },
+                    branchName = if (branchEdited) branchName else GitHubExamContributor.sanitizeBranchName(effectiveBranchSeed),
+                    onBranchNameChange = {
+                        branchEdited = true
+                        branchName = it
+                    },
+                    defaultBranchSource = effectiveBranchSeed,
+                    githubToken = githubToken,
+                    onGithubTokenChange = { githubToken = it },
+                    isSubmitting = isSubmitting || isSuccess,
+                    localOnlyNotice = "Solo local: si no envías la PR, este examen y sus archivos solo se verán en local en este dispositivo.",
+                )
+
+                PrSubmissionFeedbackSection(
+                    prSubmissionState = prSubmissionState,
+                    onOpenPrUrl = { url ->
+                        runCatching {
+                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                        }
+                    },
+                )
             }
         },
         confirmButton = {
-            Button(
-                onClick = {
-                    questionsUri?.let { qUri ->
-                        onSubmit(title, shortCode, provider, description, qUri, questionsEsUri, commentsUri)
+            if (isSuccess) {
+                Button(
+                    onClick = onDismiss,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text("Listo")
+                }
+            } else {
+                Button(
+                    onClick = {
+                        questionsUri?.let { qUri ->
+                            onSubmit(
+                                title,
+                                shortCode,
+                                provider,
+                                description,
+                                qUri,
+                                questionsEsUri,
+                                commentsUri,
+                                sendPr,
+                                cleanBranch,
+                                githubToken,
+                            )
+                        }
+                    },
+                    enabled = canSubmit,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    if (isBusy || isSubmitting) {
+                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                    } else {
+                        Text(if (sendPr) "Importar y enviar PR" else "Importar solo en local")
                     }
-                },
-                enabled = canSubmit,
-                modifier = Modifier.heightIn(min = 48.dp),
-            ) {
-                if (isBusy) {
-                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                } else {
-                    Text("Importar")
                 }
             }
         },
         dismissButton = {
-            TextButton(
-                onClick = onDismiss,
-                modifier = Modifier.heightIn(min = 48.dp),
-            ) {
-                Text("Cancelar")
+            if (!isSuccess) {
+                TextButton(
+                    onClick = onDismiss,
+                    enabled = !isSubmitting,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text("Cancelar")
+                }
             }
         },
     )

@@ -186,7 +186,8 @@ fun AceExamApp() {
                 onOpenSyncSheet = {
                     showSyncSheet = true
                 },
-                onImportCommentsUri = homeViewModel::importCommentsForActiveExam,
+                onImportComments = homeViewModel::importCommentsForActiveExam,
+                onResetPrSubmissionState = homeViewModel::resetPrSubmissionState,
                 onClearLocalComments = homeViewModel::clearLocalCommentsForActiveExam,
                 onClearCommentsStatus = homeViewModel::clearCommentsStatus,
             )

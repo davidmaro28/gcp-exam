@@ -1,8 +1,6 @@
 package com.example.ui.screens
 
 import android.net.Uri
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -41,7 +39,6 @@ import androidx.compose.material.icons.outlined.Translate
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.outlined.UploadFile
 import androidx.compose.material.icons.outlined.WarningAmber
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
@@ -84,8 +81,10 @@ import com.example.R
 import com.example.data.DecodedTestSession
 import com.example.model.PoolType
 import com.example.ui.components.ExcludedQuestionsDialog
+import com.example.ui.components.ImportCommentsWithPrDialog
 import com.example.ui.theme.MonoStatTextStyle
 import com.example.ui.viewmodel.HomeUiState
+import com.example.ui.viewmodel.PrSubmissionState
 import com.google.firebase.auth.FirebaseUser
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -98,20 +97,20 @@ fun HomeScreen(
     onOpenConfigurator: (presetPool: PoolType?, presetSelectionRandom: Boolean?) -> Unit,
     onOpenTranslationRegistry: () -> Unit,
     onOpenSyncSheet: () -> Unit,
-    onImportCommentsUri: (Uri) -> Unit,
+    onImportComments: (
+        uri: Uri,
+        sendPr: Boolean,
+        branchName: String,
+        token: String,
+        onLocalOnlyDone: () -> Unit,
+    ) -> Unit,
+    onResetPrSubmissionState: () -> Unit,
     onClearLocalComments: () -> Unit,
     onClearCommentsStatus: () -> Unit,
 ) {
     var showExcludedDialog by remember { mutableStateOf(false) }
-    var showLocalCommentsWarning by remember { mutableStateOf(false) }
+    var showImportCommentsDialog by remember { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
-    val commentsLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument(),
-    ) { uri ->
-        if (uri != null) {
-            onImportCommentsUri(uri)
-        }
-    }
 
     LaunchedEffect(uiState.commentsStatusMessage) {
         val msg = uiState.commentsStatusMessage
@@ -387,13 +386,8 @@ fun HomeScreen(
                                 loadedQuestionCount = uiState.loadedCommentsQuestionCount,
                                 hasImportedOverride = uiState.hasImportedCommentsOverride,
                                 onImportComments = {
-                                    if (uiState.loadedCommentsQuestionCount > 0) {
-                                        showLocalCommentsWarning = true
-                                    } else {
-                                        commentsLauncher.launch(
-                                            arrayOf("application/json", "text/plain", "*/*")
-                                        )
-                                    }
+                                    onResetPrSubmissionState()
+                                    showImportCommentsDialog = true
                                 },
                                 onClearLocalComments = onClearLocalComments,
                                 onSwitchExam = onOpenExamsHub,
@@ -446,43 +440,29 @@ fun HomeScreen(
         )
     }
 
-    if (showLocalCommentsWarning) {
-        AlertDialog(
-            onDismissRequest = { showLocalCommentsWarning = false },
-            icon = {
-                Icon(
-                    imageVector = Icons.Outlined.WarningAmber,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.tertiary,
-                )
+    if (showImportCommentsDialog) {
+        val activeExam = uiState.activeExam
+        val defaultBranchSeed = activeExam?.title ?: activeExam?.id ?: "comentarios"
+        ImportCommentsWithPrDialog(
+            examTitle = activeExam?.title ?: stringResource(R.string.app_name),
+            defaultBranchSeed = defaultBranchSeed,
+            alreadyHasComments = uiState.loadedCommentsQuestionCount > 0,
+            existingWarningDetail = if (uiState.loadedCommentsQuestionCount > 0) {
+                "Este examen ya tiene comentarios cargados (${uiState.loadedCommentsQuestionCount} preguntas). " +
+                    "Si los añades sin enviar PR se guardarán únicamente en local en este dispositivo."
+            } else {
+                null
             },
-            title = { Text("¿Añadir comentarios localmente?") },
-            text = {
-                Text(
-                    "Este examen ya tiene comentarios cargados (${uiState.loadedCommentsQuestionCount} preguntas). " +
-                        "El JSON que añadas se guardará únicamente en local en este dispositivo para no entrar en conflicto ni alterar los comentarios compartidos."
-                )
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        showLocalCommentsWarning = false
-                        commentsLauncher.launch(
-                            arrayOf("application/json", "text/plain", "*/*")
-                        )
-                    },
-                    modifier = Modifier.heightIn(min = 48.dp),
-                ) {
-                    Text("Elegir JSON")
+            prSubmissionState = uiState.prSubmissionState,
+            isBusy = uiState.prSubmissionState is PrSubmissionState.Submitting,
+            onSubmit = { uri, sendPr, branchName, token ->
+                onImportComments(uri, sendPr, branchName, token) {
+                    showImportCommentsDialog = false
                 }
             },
-            dismissButton = {
-                TextButton(
-                    onClick = { showLocalCommentsWarning = false },
-                    modifier = Modifier.heightIn(min = 48.dp),
-                ) {
-                    Text("Cancelar")
-                }
+            onDismiss = {
+                onResetPrSubmissionState()
+                showImportCommentsDialog = false
             },
         )
     }
@@ -800,7 +780,7 @@ private fun CommentsFileStatusCard(
                             modifier = Modifier.size(16.dp),
                         )
                         Text(
-                            text = "Aviso: Ya existen comentarios. Si añades otro JSON se guardará únicamente de forma local en este dispositivo para evitar conflictos.",
+                            text = "Aviso: Ya existen comentarios. Si añades otro JSON sin enviar PR, se guardará únicamente de forma local en este dispositivo.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onTertiaryContainer,
                         )

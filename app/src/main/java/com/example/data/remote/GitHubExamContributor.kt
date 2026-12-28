@@ -23,7 +23,6 @@ data class GitHubPrResult(
     val pullRequestUrl: String,
     val pullRequestNumber: Int,
     val branchName: String,
-    val targetRepo: String,
     val usedFork: Boolean,
 )
 
@@ -37,30 +36,18 @@ class GitHubExamContributor(
     private val context: Context,
     private val loader: QuestionBankLoader = QuestionBankLoader(context),
 ) {
-    private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-
-    fun getSavedRepoSlug(): String =
-        prefs.getString(PREF_REPO_SLUG, DEFAULT_REPO_HINT).orEmpty().ifBlank { DEFAULT_REPO_HINT }
-
-    fun saveRepoSlug(repoSlug: String) {
-        prefs.edit().putString(PREF_REPO_SLUG, repoSlug.trim()).apply()
-    }
-
     suspend fun submitExamPullRequest(
         entry: ExamCatalogEntry,
-        repoSlugInput: String,
         branchNameInput: String,
         githubToken: String,
         targetBaseBranch: String = "main",
     ): Result<GitHubPrResult> = withContext(Dispatchers.IO) {
         runCatching {
-            val cleanRepo = parseRepoSlug(repoSlugInput)
             val cleanToken = githubToken.trim()
             require(cleanToken.isNotBlank()) {
                 "Introduce tu token personal de GitHub para crear la rama y abrir la PR."
             }
 
-            saveRepoSlug(cleanRepo.fullSlug)
             val files = readExamFiles(entry)
             val desiredBranch = sanitizeBranchName(branchNameInput.ifBlank { entry.title.ifBlank { entry.id } })
 
@@ -70,27 +57,27 @@ class GitHubExamContributor(
             require(userLogin.isNotBlank()) { "No se pudo verificar el usuario autenticado en GitHub." }
 
             // 2. Inspect target repository and permissions
-            val repoObj = apiRequestJson("GET", "/repos/${cleanRepo.fullSlug}", cleanToken)
+            val repoObj = apiRequestJson("GET", "/repos/$FIXED_TARGET_REPO_SLUG", cleanToken)
             val permsObj = repoObj.optJSONObject("permissions")
             val hasPushAccess = permsObj?.optBoolean("push", false) == true
             val repoDefaultBranch = repoObj.optString("default_branch", "main").ifBlank { "main" }
 
-            val baseBranch = resolveBaseBranch(cleanRepo.fullSlug, targetBaseBranch, repoDefaultBranch, cleanToken)
+            val baseBranch = resolveBaseBranch(FIXED_TARGET_REPO_SLUG, targetBaseBranch, repoDefaultBranch, cleanToken)
             val upstreamRef = apiRequestJson(
                 "GET",
-                "/repos/${cleanRepo.fullSlug}/git/ref/heads/${urlEncode(baseBranch)}",
+                "/repos/$FIXED_TARGET_REPO_SLUG/git/ref/heads/${urlEncode(baseBranch)}",
                 cleanToken,
             )
             val baseCommitSha = upstreamRef.getJSONObject("object").getString("sha")
             val baseCommitObj = apiRequestJson(
                 "GET",
-                "/repos/${cleanRepo.fullSlug}/git/commits/$baseCommitSha",
+                "/repos/$FIXED_TARGET_REPO_SLUG/git/commits/$baseCommitSha",
                 cleanToken,
             )
             val baseTreeSha = baseCommitObj.getJSONObject("tree").getString("sha")
 
             // 3. Determine push repository (direct push vs automatic fork)
-            var pushRepoSlug = cleanRepo.fullSlug
+            var pushRepoSlug = FIXED_TARGET_REPO_SLUG
             var usedFork = false
             var pushBaseCommitSha = baseCommitSha
             var pushBaseTreeSha = baseTreeSha
@@ -99,11 +86,11 @@ class GitHubExamContributor(
                 usedFork = true
                 val forkObj = apiRequestJson(
                     "POST",
-                    "/repos/${cleanRepo.fullSlug}/forks",
+                    "/repos/$FIXED_TARGET_REPO_SLUG/forks",
                     cleanToken,
                     JSONObject().put("default_branch_only", true),
                 )
-                pushRepoSlug = forkObj.optString("full_name").ifBlank { "$userLogin/${cleanRepo.repo}" }
+                pushRepoSlug = forkObj.optString("full_name").ifBlank { "$userLogin/$FIXED_TARGET_REPO_NAME" }
 
                 // Poll briefly until GitHub finishes initializing the fork's git refs
                 var forkRefReady = false
@@ -138,13 +125,13 @@ class GitHubExamContributor(
 
             // 4. Read latest upstream catalog.json files from targetBaseBranch
             val upstreamWebCatalog = fetchRepoFileTextOrNull(
-                cleanRepo.fullSlug,
+                FIXED_TARGET_REPO_SLUG,
                 "docs/exams/catalog.json",
                 baseBranch,
                 cleanToken,
             )
             val upstreamAndroidCatalog = fetchRepoFileTextOrNull(
-                cleanRepo.fullSlug,
+                FIXED_TARGET_REPO_SLUG,
                 "app/src/main/assets/exams/catalog.json",
                 baseBranch,
                 cleanToken,
@@ -208,7 +195,7 @@ class GitHubExamContributor(
             val prBody = buildPrDescription(entry, files, finalBranch)
             val prObj = apiRequestJson(
                 "POST",
-                "/repos/${cleanRepo.fullSlug}/pulls",
+                "/repos/$FIXED_TARGET_REPO_SLUG/pulls",
                 cleanToken,
                 JSONObject()
                     .put("title", "Nuevo examen: ${entry.title} (${entry.shortCode})")
@@ -221,7 +208,6 @@ class GitHubExamContributor(
                 pullRequestUrl = prObj.getString("html_url"),
                 pullRequestNumber = prObj.getInt("number"),
                 branchName = finalBranch,
-                targetRepo = cleanRepo.fullSlug,
                 usedFork = usedFork,
             )
         }
@@ -468,27 +454,12 @@ class GitHubExamContributor(
     private fun urlEncode(value: String): String = URLEncoder.encode(value, "UTF-8").replace("+", "%20")
 
     companion object {
-        private const val PREFS_NAME = "exam_prep_github_prefs"
-        private const val PREF_REPO_SLUG = "target_repo_slug"
-        const val DEFAULT_REPO_HINT = "davidmaro28/"
+        private const val FIXED_TARGET_REPO_SLUG = "davidmaro28/gcp-exam"
+        private const val FIXED_TARGET_REPO_NAME = "gcp-exam"
 
-        private val REPO_REGEX = Regex("""^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$""")
         private val DIACRITICS_REGEX = Regex("""\p{Mn}+""")
         private val NON_BRANCH_CHARS = Regex("""[^a-z0-9_-]+""")
         private val MULTI_DASH = Regex("""-{2,}""")
-
-        fun parseRepoSlug(raw: String): RepoSlug {
-            val cleaned = raw.trim()
-                .removePrefix("https://github.com/")
-                .removePrefix("http://github.com/")
-                .removeSuffix(".git")
-                .trim('/')
-            require(REPO_REGEX.matches(cleaned)) {
-                "Escribe el repositorio destino con formato 'usuario/repositorio' (ej. davidmaro28/mi-repo)."
-            }
-            val parts = cleaned.split("/", limit = 2)
-            return RepoSlug(owner = parts[0], repo = parts[1])
-        }
 
         fun sanitizeBranchName(raw: String): String {
             val normalized = Normalizer.normalize(raw.trim(), Normalizer.Form.NFD)
@@ -558,8 +529,4 @@ class GitHubExamContributor(
             return resultArray.toString(2) + "\n"
         }
     }
-}
-
-data class RepoSlug(val owner: String, val repo: String) {
-    val fullSlug: String get() = "$owner/$repo"
 }

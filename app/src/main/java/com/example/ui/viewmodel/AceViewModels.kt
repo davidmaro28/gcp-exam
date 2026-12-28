@@ -56,7 +56,6 @@ data class ExamsHubUiState(
     val isBusy: Boolean = false,
     val statusMessage: String? = null,
     val errorMessage: String? = null,
-    val savedGitHubRepo: String = GitHubExamContributor.DEFAULT_REPO_HINT,
     val prSubmissionState: PrSubmissionState = PrSubmissionState.Idle,
 )
 
@@ -67,7 +66,6 @@ class ExamsHubViewModel(
     private val _isBusy = MutableStateFlow(false)
     private val _statusMessage = MutableStateFlow<String?>(null)
     private val _errorMessage = MutableStateFlow<String?>(null)
-    private val _savedGitHubRepo = MutableStateFlow(repository.getSavedGitHubRepo())
     private val _prSubmissionState = MutableStateFlow<PrSubmissionState>(PrSubmissionState.Idle)
 
     private val hubCatalogFlow = combine(
@@ -108,14 +106,12 @@ class ExamsHubViewModel(
         _isBusy,
         _statusMessage,
         _errorMessage,
-        _savedGitHubRepo,
         _prSubmissionState,
-    ) { isBusy, statusMsg, errorMsg, savedRepo, prState ->
+    ) { isBusy, statusMsg, errorMsg, prState ->
         HubFeedbackSnapshot(
             isBusy = isBusy,
             statusMessage = statusMsg,
             errorMessage = errorMsg,
-            savedGitHubRepo = savedRepo,
             prSubmissionState = prState,
         )
     }
@@ -133,7 +129,6 @@ class ExamsHubViewModel(
             isBusy = feedback.isBusy,
             statusMessage = feedback.statusMessage,
             errorMessage = feedback.errorMessage,
-            savedGitHubRepo = feedback.savedGitHubRepo,
             prSubmissionState = feedback.prSubmissionState,
         )
     }.stateIn(
@@ -156,17 +151,57 @@ class ExamsHubViewModel(
         }
     }
 
-    fun importCommentsForExam(examId: String, uri: Uri) {
+    fun importCommentsForExam(
+        examId: String,
+        uri: Uri,
+        sendPr: Boolean = false,
+        branchName: String = "",
+        githubToken: String = "",
+        onLocalOnlyDone: () -> Unit = {},
+    ) {
         viewModelScope.launch {
             _isBusy.value = true
             _errorMessage.value = null
             _statusMessage.value = null
+            if (sendPr) {
+                _prSubmissionState.value = PrSubmissionState.Submitting
+            }
             val res = repository.importCommentsForExam(examId, uri)
+            if (res.isFailure) {
+                _isBusy.value = false
+                val msg = res.exceptionOrNull()?.localizedMessage
+                    ?: "El archivo comments.json no tiene un formato válido."
+                if (sendPr) {
+                    _prSubmissionState.value = PrSubmissionState.Error(msg)
+                } else {
+                    _errorMessage.value = msg
+                }
+                return@launch
+            }
+            val count = res.getOrThrow()
+            if (!sendPr) {
+                _isBusy.value = false
+                _statusMessage.value =
+                    "Comentarios guardados solo en local ($count preguntas). Solo se verán en este dispositivo."
+                onLocalOnlyDone()
+                return@launch
+            }
+
+            val prRes = repository.submitExamPullRequest(
+                examId = examId,
+                branchName = branchName,
+                githubToken = githubToken,
+            )
             _isBusy.value = false
-            res.onSuccess { count ->
-                _statusMessage.value = "Comentarios locales añadidos ($count preguntas en '$examId'). Solo aplican en este dispositivo."
+            prRes.onSuccess { prResult ->
+                _prSubmissionState.value = PrSubmissionState.Success(prResult)
+                _statusMessage.value =
+                    "PR #${prResult.pullRequestNumber} creada en rama '${prResult.branchName}'."
             }.onFailure { err ->
-                _errorMessage.value = err.localizedMessage ?: "El archivo comments.json no tiene un formato válido."
+                _prSubmissionState.value = PrSubmissionState.Error(
+                    "Comentarios guardados en local ($count preguntas), pero falló la PR: " +
+                        (err.localizedMessage ?: "revisa tu token de GitHub.")
+                )
             }
         }
     }
@@ -194,12 +229,18 @@ class ExamsHubViewModel(
         questionsUri: Uri,
         questionsEsUri: Uri?,
         commentsUri: Uri?,
-        onImported: () -> Unit,
+        sendPr: Boolean = false,
+        branchName: String = "",
+        githubToken: String = "",
+        onLocalOnlyDone: () -> Unit = {},
     ) {
         viewModelScope.launch {
             _isBusy.value = true
             _errorMessage.value = null
             _statusMessage.value = null
+            if (sendPr) {
+                _prSubmissionState.value = PrSubmissionState.Submitting
+            }
             val res = repository.importCustomExam(
                 title = title,
                 shortCode = shortCode,
@@ -209,12 +250,42 @@ class ExamsHubViewModel(
                 questionsEsUri = questionsEsUri,
                 commentsUri = commentsUri,
             )
+            if (res.isFailure) {
+                _isBusy.value = false
+                val msg = res.exceptionOrNull()?.localizedMessage ?: "No se pudo importar el examen JSON."
+                if (sendPr) {
+                    _prSubmissionState.value = PrSubmissionState.Error(msg)
+                } else {
+                    _errorMessage.value = msg
+                }
+                return@launch
+            }
+
+            val entry = res.getOrThrow()
+            if (!sendPr) {
+                _isBusy.value = false
+                _statusMessage.value =
+                    "Examen '${entry.title}' importado solo en local (visible únicamente en este dispositivo)."
+                onLocalOnlyDone()
+                return@launch
+            }
+
+            val prRes = repository.submitExamPullRequest(
+                examId = entry.id,
+                branchName = branchName.ifBlank { entry.title },
+                githubToken = githubToken,
+                entryOverride = entry,
+            )
             _isBusy.value = false
-            res.onSuccess { entry ->
-                _statusMessage.value = "Examen '${entry.title}' importado y seleccionado."
-                onImported()
+            prRes.onSuccess { prResult ->
+                _prSubmissionState.value = PrSubmissionState.Success(prResult)
+                _statusMessage.value =
+                    "PR #${prResult.pullRequestNumber} creada en rama '${prResult.branchName}'."
             }.onFailure { err ->
-                _errorMessage.value = err.localizedMessage ?: "No se pudo importar el examen JSON."
+                _prSubmissionState.value = PrSubmissionState.Error(
+                    "El examen se guardó en local, pero falló el envío de la PR: " +
+                        (err.localizedMessage ?: "revisa tu token de GitHub.")
+                )
             }
         }
     }
@@ -228,7 +299,6 @@ class ExamsHubViewModel(
 
     fun submitExamPullRequest(
         examId: String,
-        repoSlug: String,
         branchName: String,
         token: String,
     ) {
@@ -236,11 +306,9 @@ class ExamsHubViewModel(
             _prSubmissionState.value = PrSubmissionState.Submitting
             val res = repository.submitExamPullRequest(
                 examId = examId,
-                repoSlug = repoSlug,
                 branchName = branchName,
                 githubToken = token,
             )
-            _savedGitHubRepo.value = repository.getSavedGitHubRepo()
             res.onSuccess { prResult ->
                 _prSubmissionState.value = PrSubmissionState.Success(prResult)
                 _statusMessage.value =
@@ -286,7 +354,6 @@ private data class HubFeedbackSnapshot(
     val isBusy: Boolean,
     val statusMessage: String?,
     val errorMessage: String?,
-    val savedGitHubRepo: String,
     val prSubmissionState: PrSubmissionState,
 )
 
@@ -305,6 +372,7 @@ data class HomeUiState(
     val hasImportedCommentsOverride: Boolean = false,
     val commentsStatusMessage: String? = null,
     val syncStatus: SyncStatusState = SyncStatusState.Idle,
+    val prSubmissionState: PrSubmissionState = PrSubmissionState.Idle,
 )
 
 class HomeViewModel(
@@ -315,6 +383,7 @@ class HomeViewModel(
     val configError: StateFlow<String?> = _configError.asStateFlow()
 
     private val _commentsStatusMessage = MutableStateFlow<String?>(null)
+    private val _prSubmissionState = MutableStateFlow<PrSubmissionState>(PrSubmissionState.Idle)
 
     private val bankDetailsFlow = combine(
         repository.activeExam,
@@ -337,14 +406,15 @@ class HomeViewModel(
         repository.activeSession,
         repository.translationReports,
         repository.syncStatus,
-        _commentsStatusMessage,
-    ) { progress, activeSession, reports, syncStatus, commentsStatus ->
+        combine(_commentsStatusMessage, _prSubmissionState) { msg, pr -> msg to pr },
+    ) { progress, activeSession, reports, syncStatus, statusPair ->
         HomeProgressSnapshot(
             progress = progress,
             activeSession = activeSession,
             reports = reports,
             syncStatus = syncStatus,
-            commentsStatusMessage = commentsStatus,
+            commentsStatusMessage = statusPair.first,
+            prSubmissionState = statusPair.second,
         )
     }
 
@@ -378,6 +448,7 @@ class HomeViewModel(
             hasImportedCommentsOverride = bankSnap.hasImportedCommentsOverride,
             commentsStatusMessage = progSnap.commentsStatusMessage,
             syncStatus = progSnap.syncStatus,
+            prSubmissionState = progSnap.prSubmissionState,
         )
     }.stateIn(
         scope = viewModelScope,
@@ -410,19 +481,57 @@ class HomeViewModel(
         }
     }
 
-    fun importCommentsForActiveExam(uri: Uri) {
+    fun importCommentsForActiveExam(
+        uri: Uri,
+        sendPr: Boolean = false,
+        branchName: String = "",
+        githubToken: String = "",
+        onLocalOnlyDone: () -> Unit = {},
+    ) {
         val examId = repository.selectedExamId.value ?: AceRepository.DEFAULT_EXAM_ID
         viewModelScope.launch {
             _commentsStatusMessage.value = null
+            if (sendPr) {
+                _prSubmissionState.value = PrSubmissionState.Submitting
+            }
             val result = repository.importCommentsForExam(examId, uri)
-            result.onSuccess { count ->
+            if (result.isFailure) {
+                val msg = "Error al leer comments.json: ${result.exceptionOrNull()?.localizedMessage ?: "formato inválido"}"
+                if (sendPr) {
+                    _prSubmissionState.value = PrSubmissionState.Error(msg)
+                } else {
+                    _commentsStatusMessage.value = msg
+                }
+                return@launch
+            }
+            val count = result.getOrThrow()
+            if (!sendPr) {
                 _commentsStatusMessage.value =
-                    "Archivo comments.json añadido solo en local ($count preguntas con comentarios)."
+                    "Comentarios guardados solo en local ($count preguntas). Solo se verán en este dispositivo."
+                onLocalOnlyDone()
+                return@launch
+            }
+
+            val prRes = repository.submitExamPullRequest(
+                examId = examId,
+                branchName = branchName,
+                githubToken = githubToken,
+            )
+            prRes.onSuccess { prResult ->
+                _prSubmissionState.value = PrSubmissionState.Success(prResult)
+                _commentsStatusMessage.value =
+                    "PR #${prResult.pullRequestNumber} creada en rama '${prResult.branchName}'."
             }.onFailure { err ->
-                _commentsStatusMessage.value =
-                    "Error al leer comments.json: ${err.localizedMessage ?: "formato inválido"}"
+                _prSubmissionState.value = PrSubmissionState.Error(
+                    "Comentarios guardados en local ($count preguntas), pero falló la PR: " +
+                        (err.localizedMessage ?: "revisa tu token de GitHub.")
+                )
             }
         }
+    }
+
+    fun resetPrSubmissionState() {
+        _prSubmissionState.value = PrSubmissionState.Idle
     }
 
     fun clearLocalCommentsForActiveExam() {
@@ -467,6 +576,7 @@ private data class HomeProgressSnapshot(
     val reports: List<TranslationReportEntity>,
     val syncStatus: SyncStatusState,
     val commentsStatusMessage: String?,
+    val prSubmissionState: PrSubmissionState,
 )
 
 sealed interface TestSessionUiState {

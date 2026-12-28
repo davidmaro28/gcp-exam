@@ -45,7 +45,6 @@ import {
 import {
   buildPrBundleEntries,
   buildZipBlob,
-  DEFAULT_REPO_HINT,
   sanitizeBranchName,
   submitExamPullRequest,
 } from './github-pr.js';
@@ -59,7 +58,6 @@ const STORAGE_KEYS = {
   SELECTED_EXAM: 'exam_prep_selected_exam_v1',
   CUSTOM_EXAMS: 'exam_prep_custom_exams_v1',
   COMMENT_OVERRIDES: 'exam_prep_comment_overrides_v1',
-  GITHUB_REPO: 'exam_prep_github_repo_v1',
   THEME: 'ace_exam_theme_v1',
 };
 
@@ -164,7 +162,7 @@ const state = {
   // Registry Screen State
   registryFilter: 'ALL', // 'ALL' | 'OPEN' | 'REVIEWED'
 
-  // Active Modal ('sync' | 'excluded' | 'grid' | 'finish' | 'report' | 'import_exam' | 'delete_exam' | null)
+  // Active Modal ('sync' | 'excluded' | 'grid' | 'finish' | 'report' | 'import_exam' | 'import_comments' | 'delete_exam' | 'share_exam_pr' | null)
   modal: null,
   modalPayload: null,
   authLoading: false,
@@ -500,29 +498,117 @@ async function selectAndOpenExam(examId) {
   render({ scrollTop: true });
 }
 
-async function handleImportCommentsFile(examId, file) {
-  if (!file) return;
+function syncPrDraftFieldsFromDom() {
+  const p = state.modalPayload;
+  if (!p) return;
+  const titleEl = document.getElementById('import-exam-title');
+  const codeEl = document.getElementById('import-exam-code');
+  const provEl = document.getElementById('import-exam-provider');
+  const descEl = document.getElementById('import-exam-desc');
+  const branchEl = document.getElementById('pr-branch-input');
+  const tokenEl = document.getElementById('pr-token-input');
+  const sendPrEl = document.getElementById('inline-send-pr-checkbox');
+
+  if (titleEl) p.title = titleEl.value;
+  if (codeEl) p.shortCode = codeEl.value;
+  if (provEl) p.provider = provEl.value;
+  if (descEl) p.description = descEl.value;
+  if (branchEl) p.branchName = branchEl.value;
+  if (tokenEl) p.githubToken = tokenEl.value;
+  if (sendPrEl) p.sendPr = Boolean(sendPrEl.checked);
+}
+
+async function handleImportCommentsModalSubmit() {
+  const p = state.modalPayload;
+  if (!p?.examId) return;
+  syncPrDraftFieldsFromDom();
+
+  p.error = '';
+  if (!p.commentsText) {
+    p.error = 'Selecciona un archivo comments.json válido.';
+    renderModal();
+    return;
+  }
+
+  let parsed;
   try {
-    const text = await file.text();
-    const parsed = parseCommentsJson(text);
+    parsed = parseCommentsJson(p.commentsText);
     if (parsed.size === 0) {
       throw new Error('El archivo no contiene comentarios válidos.');
     }
-    await idbSet(fileKey(examId, 'comments'), text);
-    state.commentOverrides[examId] = true;
-    const custom = state.customExams.find((c) => c.id === examId);
+  } catch (err) {
+    p.error = `Error en comments.json: ${err?.message || 'formato JSON inválido'}`;
+    renderModal();
+    return;
+  }
+
+  const token = String(p.githubToken || '').trim();
+  if (p.sendPr && !token) {
+    p.error = 'Introduce tu token personal de GitHub para crear la rama y abrir la PR.';
+    renderModal();
+    return;
+  }
+
+  try {
+    await idbSet(fileKey(p.examId, 'comments'), p.commentsText);
+    state.commentOverrides[p.examId] = true;
+    const custom = state.customExams.find((c) => c.id === p.examId);
     if (custom) {
       custom.hasCommentsFile = true;
     }
     saveStorage();
 
-    if (state.selectedExamId === examId) {
-      await loadExamById(examId);
+    if (state.selectedExamId === p.examId) {
+      await loadExamById(p.examId);
     }
-    showToast(`Comentarios añadidos solo en local: ${parsed.size} preguntas.`);
+
+    if (!p.sendPr) {
+      state.modal = null;
+      state.modalPayload = null;
+      render();
+      showToast(`Comentarios guardados solo en local (${parsed.size} preguntas). Solo se verán en este navegador.`);
+      return;
+    }
+
+    const entry = getAllExams().find((item) => item.id === p.examId);
+    if (!entry) {
+      throw new Error('No se encontró el examen seleccionado.');
+    }
+
+    p.submitting = true;
+    p.error = '';
+    p.statusText = 'Preparando archivos del examen…';
+    p.result = null;
+    renderModal();
+
+    const files = await readExamFilesForPr(entry);
+    const result = await submitExamPullRequest({
+      entry: {
+        ...entry,
+        hasImportedCommentsOverride: true,
+      },
+      files,
+      branchNameInput: p.branchName || entry.title || entry.id,
+      githubToken: token,
+      onStatus: (msg) => {
+        if (state.modal === 'import_comments' && state.modalPayload) {
+          state.modalPayload.statusText = msg;
+          renderModalOnlyIfOpen();
+        }
+      },
+    });
+    p.submitting = false;
+    p.statusText = '';
+    p.result = result;
+    showToast(`PR #${result.pullRequestNumber} creada en rama '${result.branchName}'.`);
     render();
   } catch (err) {
-    showToast(`Error en comments.json: ${err?.message || 'formato JSON inválido'}`);
+    p.submitting = false;
+    p.statusText = '';
+    p.error = p.sendPr
+      ? `Comentarios guardados en local (${parsed.size} preguntas), pero falló la PR: ${err?.message || 'revisa tu token de GitHub.'}`
+      : err?.message || 'No se pudieron guardar los comentarios.';
+    render();
   }
 }
 
@@ -542,40 +628,46 @@ async function clearLocalCommentsOverride(examId) {
 }
 
 async function handleImportCustomExamSubmit() {
-  const payload = state.modalPayload || {};
-  const titleEl = document.getElementById('import-exam-title');
-  const codeEl = document.getElementById('import-exam-code');
-  const providerEl = document.getElementById('import-exam-provider');
-  const descEl = document.getElementById('import-exam-desc');
+  const p = state.modalPayload || {};
+  syncPrDraftFieldsFromDom();
 
-  const title = (titleEl?.value || payload.title || '').trim();
-  const shortCodeRaw = (codeEl?.value || payload.shortCode || '').trim().toUpperCase().slice(0, 8);
-  const provider = (providerEl?.value || payload.provider || 'Personalizado').trim() || 'Personalizado';
-  const description = (descEl?.value || payload.description || '').trim();
+  const title = (p.title || '').trim();
+  const shortCodeRaw = (p.shortCode || '').trim().toUpperCase().slice(0, 8);
+  const provider = (p.provider || 'Personalizado').trim() || 'Personalizado';
+  const description = (p.description || '').trim();
+  const token = String(p.githubToken || '').trim();
 
+  p.error = '';
   if (!title) {
-    showToast('Escribe un nombre para el examen.');
+    p.error = 'Escribe un nombre para el examen.';
+    renderModal();
     return;
   }
-  if (!payload.questionsText) {
-    showToast('Selecciona el archivo questions.json.');
+  if (!p.questionsText) {
+    p.error = 'Selecciona el archivo questions.json.';
+    renderModal();
+    return;
+  }
+  if (p.sendPr && !token) {
+    p.error = 'Introduce tu token personal de GitHub para crear la rama y abrir la PR.';
+    renderModal();
     return;
   }
 
   try {
-    const rawEn = JSON.parse(payload.questionsText);
+    const rawEn = JSON.parse(p.questionsText);
     if (!Array.isArray(rawEn) || rawEn.length === 0) {
       throw new Error('El archivo questions.json debe ser un array de preguntas no vacío.');
     }
     let rawEs = [];
-    if (payload.questionsEsText) {
-      rawEs = JSON.parse(payload.questionsEsText);
+    if (p.questionsEsText) {
+      rawEs = JSON.parse(p.questionsEsText);
       if (!Array.isArray(rawEs)) {
         throw new Error('El archivo questions_es.json debe ser un array JSON.');
       }
     }
-    if (payload.commentsText) {
-      parseCommentsJson(payload.commentsText);
+    if (p.commentsText) {
+      parseCommentsJson(p.commentsText);
     }
 
     const shortCode = shortCodeRaw || title.slice(0, 4).toUpperCase();
@@ -593,12 +685,12 @@ async function handleImportCustomExamSubmit() {
       throw new Error('No hay preguntas válidas en el archivo seleccionado.');
     }
 
-    await idbSet(fileKey(candidateId, 'questions'), payload.questionsText);
-    if (payload.questionsEsText) {
-      await idbSet(fileKey(candidateId, 'questions_es'), payload.questionsEsText);
+    await idbSet(fileKey(candidateId, 'questions'), p.questionsText);
+    if (p.questionsEsText) {
+      await idbSet(fileKey(candidateId, 'questions_es'), p.questionsEsText);
     }
-    if (payload.commentsText) {
-      await idbSet(fileKey(candidateId, 'comments'), payload.commentsText);
+    if (p.commentsText) {
+      await idbSet(fileKey(candidateId, 'comments'), p.commentsText);
       state.commentOverrides[candidateId] = true;
     }
 
@@ -612,19 +704,61 @@ async function handleImportCustomExamSubmit() {
       secondaryLanguage: summary.hasSpanishTranslation ? 'ES' : null,
       questionsPath: '',
       questionsEsPath: summary.hasSpanishTranslation ? 'idb://questions_es' : null,
-      commentsPath: payload.commentsText ? 'idb://comments' : null,
+      commentsPath: p.commentsText ? 'idb://comments' : null,
       isCustom: true,
-      hasCommentsFile: Boolean(payload.commentsText),
+      hasCommentsFile: Boolean(p.commentsText),
     };
 
     state.customExams.push(newEntry);
     saveStorage();
-    state.modal = null;
-    state.modalPayload = null;
-    await selectAndOpenExam(candidateId);
-    showToast(`Examen '${title}' importado y seleccionado.`);
+
+    if (!p.sendPr) {
+      state.modal = null;
+      state.modalPayload = null;
+      await selectAndOpenExam(candidateId);
+      showToast(`Examen '${title}' importado solo en local. Solo se verá en este navegador.`);
+      return;
+    }
+
+    await loadExamById(candidateId);
+    p.importedExamId = candidateId;
+    p.submitting = true;
+    p.error = '';
+    p.statusText = 'Preparando archivos del examen…';
+    p.result = null;
+    renderModal();
+
+    const result = await submitExamPullRequest({
+      entry: newEntry,
+      files: {
+        questionsJson: p.questionsText,
+        questionsEsJson: p.questionsEsText || null,
+        commentsJson: p.commentsText || null,
+      },
+      branchNameInput: p.branchName || title || candidateId,
+      githubToken: token,
+      onStatus: (msg) => {
+        if (state.modal === 'import_exam' && state.modalPayload) {
+          state.modalPayload.statusText = msg;
+          renderModalOnlyIfOpen();
+        }
+      },
+    });
+    p.submitting = false;
+    p.statusText = '';
+    p.result = result;
+    showToast(`PR #${result.pullRequestNumber} creada en rama '${result.branchName}'.`);
+    render();
   } catch (err) {
-    showToast(err?.message || 'No se pudo importar el examen.');
+    if (p.importedExamId) {
+      p.submitting = false;
+      p.statusText = '';
+      p.error = `El examen se guardó en local, pero falló el envío de la PR: ${err?.message || 'revisa tu token de GitHub.'}`;
+      render();
+    } else {
+      p.error = err?.message || 'No se pudo importar el examen.';
+      renderModal();
+    }
   }
 }
 
@@ -689,26 +823,18 @@ async function readExamFilesForPr(entry) {
 async function handleSubmitExamPr() {
   const p = state.modalPayload;
   if (!p?.entry) return;
-  const repoEl = document.getElementById('pr-repo-input');
   const branchEl = document.getElementById('pr-branch-input');
   const tokenEl = document.getElementById('pr-token-input');
 
-  p.repoSlug = (repoEl?.value || p.repoSlug || '').trim();
   p.branchName = (branchEl?.value || p.branchName || '').trim();
   const token = (tokenEl?.value || '').trim();
 
-  if (!p.repoSlug) {
-    p.error = "Introduce el repositorio destino (ej. davidmaro28/tu-repo).";
-    renderModal();
-    return;
-  }
   if (!token) {
     p.error = 'Introduce tu token personal de GitHub para crear la rama y abrir la PR.';
     renderModal();
     return;
   }
 
-  localStorage.setItem(STORAGE_KEYS.GITHUB_REPO, p.repoSlug);
   p.submitting = true;
   p.error = '';
   p.statusText = 'Preparando archivos del examen…';
@@ -723,7 +849,6 @@ async function handleSubmitExamPr() {
         hasImportedCommentsOverride: Boolean(state.commentOverrides[p.entry.id]),
       },
       files,
-      repoSlugInput: p.repoSlug,
       branchNameInput: p.branchName,
       githubToken: token,
       onStatus: (msg) => {
@@ -1423,6 +1548,78 @@ function renderCommunityCommentsSection(questionNumber, scopePrefix) {
   `;
 }
 
+function renderInlinePrSection({
+  sendPr,
+  branchName,
+  defaultBranchSeed,
+  tokenValue,
+  isSubmitting,
+  localOnlyNotice,
+}) {
+  const cleanBranch = sanitizeBranchName(branchName || defaultBranchSeed || 'nuevo-examen');
+  return `
+    <div style="display:flex;flex-direction:column;gap:8px;">
+      <label class="checkbox-row" style="border:1px solid var(--outline-variant);border-radius:10px;padding:10px;background:${sendPr ? 'color-mix(in srgb, var(--primary-container) 45%, transparent)' : 'color-mix(in srgb, var(--surface-variant) 45%, transparent)'};">
+        <input id="inline-send-pr-checkbox" type="checkbox" class="checkbox-control" ${sendPr ? 'checked' : ''} ${isSubmitting ? 'disabled' : ''} data-action="toggle-inline-send-pr" />
+        <div style="flex:1;">
+          <div style="font-size:14px;font-weight:600;">Enviar también como Pull Request</div>
+          <div style="font-size:12px;color:var(--on-surface-variant);">
+            Se creará una rama hacia <code>main</code> pendiente de validación para compartirlo.
+          </div>
+        </div>
+      </label>
+      ${!sendPr
+        ? `
+          <div class="notice-box tertiary">
+            <span style="flex-shrink:0;">${ICONS.info}</span>
+            <span>${escapeHtml(localOnlyNotice)}</span>
+          </div>
+        `
+        : `
+          <div>
+            <label for="pr-branch-input" style="display:block;font-size:12px;color:var(--on-surface-variant);margin-bottom:4px;">Nombre de la rama *</label>
+            <input id="pr-branch-input" type="text" maxlength="60" class="text-input" value="${escapeHtml(branchName || '')}" ${isSubmitting ? 'disabled' : ''} />
+            <div id="pr-branch-preview" style="font-size:11.5px;color:var(--on-surface-variant);margin-top:4px;">Rama final: <code>${escapeHtml(cleanBranch)}</code> → <code>main</code></div>
+          </div>
+          <div>
+            <label for="pr-token-input" style="display:block;font-size:12px;color:var(--on-surface-variant);margin-bottom:4px;">Token personal GitHub (PAT) *</label>
+            <input id="pr-token-input" type="password" autocomplete="off" class="text-input" placeholder="github_pat_… o ghp_…" value="${escapeHtml(tokenValue || '')}" ${isSubmitting ? 'disabled' : ''} />
+            <div style="font-size:11.5px;color:var(--on-surface-variant);margin-top:4px;">Permisos: Contents (Read &amp; write) y Pull requests (Read &amp; write). Solo se usa en memoria y nunca se guarda.</div>
+          </div>
+        `}
+    </div>
+  `;
+}
+
+function renderPrFeedbackBox(p) {
+  return `
+    ${p.submitting
+      ? `
+        <div class="notice-box surface" style="align-items:center;">
+          <span class="spinner" style="width:18px;height:18px;border-width:2px;flex-shrink:0;"></span>
+          <span>${escapeHtml(p.statusText || 'Creando rama y abriendo Pull Request hacia main…')}</span>
+        </div>
+      `
+      : ''}
+    ${p.error
+      ? `<div class="notice-box" style="background:var(--error-container);color:var(--on-error-container);">${escapeHtml(p.error)}</div>`
+      : ''}
+    ${p.result
+      ? `
+        <div class="notice-box secondary" style="flex-direction:column;gap:8px;">
+          <strong style="font-size:14px;">PR #${p.result.pullRequestNumber} lista en rama '${escapeHtml(p.result.branchName)}'</strong>
+          <span>${p.result.usedFork
+            ? 'Se creó un fork automático y la Pull Request quedó abierta hacia main pendiente de validación.'
+            : 'Pull Request abierta hacia main pendiente de validación.'}</span>
+          <a class="btn btn-primary btn-full" href="${escapeHtml(p.result.pullRequestUrl)}" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">
+            Abrir PR #${p.result.pullRequestNumber} en GitHub
+          </a>
+        </div>
+      `
+      : ''}
+  `;
+}
+
 // --- Screen Renderers ---
 
 function renderExamsHubScreen() {
@@ -1500,17 +1697,16 @@ function renderExamsHubScreen() {
             ? `
               <div class="notice-box tertiary">
                 <span style="flex-shrink:0;">${ICONS.info}</span>
-                <span>Aviso: ya existen comentarios. Si añades un JSON será únicamente en local (este navegador).</span>
+                <span>Aviso: ya existen comentarios. Si añades un JSON sin enviar PR, se guardará únicamente en local (este navegador).</span>
               </div>
             `
             : ''}
 
           <div style="display:flex;flex-direction:column;gap:8px;">
-            <button type="button" class="btn btn-outlined btn-full" data-action="request-import-comments" data-exam-id="${escapeHtml(entry.id)}" data-input-id="${escapeHtml(fileInputId)}">
+            <button type="button" class="btn btn-outlined btn-full" data-action="request-import-comments" data-exam-id="${escapeHtml(entry.id)}">
               ${ICONS.forum}
               <span>Añadir comentarios (JSON)</span>
             </button>
-            <input id="${escapeHtml(fileInputId)}" type="file" accept=".json,.txt,application/json,text/plain" class="sr-only-file" data-file-action="import-exam-comments" data-exam-id="${escapeHtml(entry.id)}" />
             ${hasOverride
               ? `<button type="button" class="btn btn-text" style="align-self:flex-end;" data-action="clear-local-comments" data-exam-id="${escapeHtml(entry.id)}">Quitar comentarios locales</button>`
               : ''}
@@ -1655,17 +1851,16 @@ function renderHomeScreen() {
         ? `
           <div class="notice-box tertiary">
             <span style="flex-shrink:0;">${ICONS.info}</span>
-            <span>Aviso: Ya existen comentarios. Si añades otro JSON se guardará únicamente de forma local en este navegador para evitar conflictos.</span>
+            <span>Aviso: Ya existen comentarios. Si añades otro JSON sin enviar PR, se guardará únicamente de forma local en este navegador.</span>
           </div>
         `
         : ''}
       <div style="display:flex;flex-direction:column;gap:8px;">
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
-          <button type="button" class="btn btn-outlined" style="flex:1;" data-action="request-import-comments" data-exam-id="${escapeHtml(examId)}" data-input-id="home-comments-upload">
+          <button type="button" class="btn btn-outlined" style="flex:1;" data-action="request-import-comments" data-exam-id="${escapeHtml(examId)}">
             ${ICONS.upload}
             <span>Añadir comentarios (JSON)</span>
           </button>
-          <input id="home-comments-upload" type="file" accept=".json,.txt,application/json,text/plain" class="sr-only-file" data-file-action="import-exam-comments" data-exam-id="${escapeHtml(examId)}" />
           <button type="button" class="btn btn-outlined" data-action="go-exams">
             ${ICONS.apps}
             <span>Exámenes</span>
@@ -2610,58 +2805,115 @@ function renderModal() {
     `;
   } else if (state.modal === 'import_exam') {
     const p = state.modalPayload || {};
+    const isSubmitting = Boolean(p.submitting);
+    const isSuccess = Boolean(p.result);
+    const defaultBranch = p.title || p.shortCode || 'nuevo-examen';
+    const branchValue = p.branchEdited ? p.branchName : sanitizeBranchName(defaultBranch);
+
     contentHtml = `
       <div style="display:flex;align-items:center;justify-content:space-between;">
-        <h2 class="top-title">Importar nuevo examen</h2>
-        <button type="button" class="icon-btn" aria-label="Cerrar" data-action="close-modal">${ICONS.close}</button>
+        <h2 class="top-title">Añadir examen (JSON)</h2>
+        <button type="button" class="icon-btn" aria-label="Cerrar" ${isSubmitting ? 'disabled' : ''} data-action="close-modal">${ICONS.close}</button>
       </div>
       <p style="margin:0;font-size:13px;color:var(--on-surface-variant);">
         Sube el JSON principal de preguntas y, opcionalmente, la traducción al castellano y su archivo <code>comments.json</code>.
       </p>
       <div style="display:flex;flex-direction:column;gap:10px;">
-        <input id="import-exam-title" type="text" maxlength="80" class="text-input" placeholder="Nombre del examen * (Ej. Professional Cloud Architect)" value="${escapeHtml(p.title || '')}" />
+        <input id="import-exam-title" type="text" maxlength="80" class="text-input" placeholder="Nombre del examen * (Ej. Professional Cloud Architect)" value="${escapeHtml(p.title || '')}" ${isSubmitting || isSuccess ? 'disabled' : ''} />
         <div style="display:flex;gap:8px;">
-          <input id="import-exam-code" type="text" maxlength="8" class="text-input" style="flex:1;" placeholder="Siglas (PCA)" value="${escapeHtml(p.shortCode || '')}" />
-          <input id="import-exam-provider" type="text" maxlength="40" class="text-input" style="flex:1.4;" placeholder="Proveedor" value="${escapeHtml(p.provider || 'Google Cloud')}" />
+          <input id="import-exam-code" type="text" maxlength="8" class="text-input" style="flex:1;" placeholder="Siglas (PCA)" value="${escapeHtml(p.shortCode || '')}" ${isSubmitting || isSuccess ? 'disabled' : ''} />
+          <input id="import-exam-provider" type="text" maxlength="40" class="text-input" style="flex:1.4;" placeholder="Proveedor" value="${escapeHtml(p.provider || 'Google Cloud')}" ${isSubmitting || isSuccess ? 'disabled' : ''} />
         </div>
-        <input id="import-exam-desc" type="text" maxlength="160" class="text-input" placeholder="Descripción (opcional)" value="${escapeHtml(p.description || '')}" />
+        <input id="import-exam-desc" type="text" maxlength="160" class="text-input" placeholder="Descripción (opcional)" value="${escapeHtml(p.description || '')}" ${isSubmitting || isSuccess ? 'disabled' : ''} />
 
         <label for="pick-custom-questions" class="file-picker-btn ${p.questionsText ? 'loaded' : ''}">
           <span>${p.questionsName ? `1. ${escapeHtml(p.questionsName)} ✓` : '1. Seleccionar questions.json *'}</span>
           ${ICONS.upload}
         </label>
-        <input id="pick-custom-questions" type="file" accept=".json,application/json" class="sr-only-file" data-file-action="import-draft-file" data-field="questions" />
+        <input id="pick-custom-questions" type="file" accept=".json,application/json" class="sr-only-file" data-file-action="import-draft-file" data-field="questions" ${isSubmitting || isSuccess ? 'disabled' : ''} />
 
         <label for="pick-custom-es" class="file-picker-btn ${p.questionsEsText ? 'loaded' : ''}">
           <span>${p.questionsEsName ? `2. ${escapeHtml(p.questionsEsName)} ✓` : '2. Traducción ES (opcional)'}</span>
           ${ICONS.upload}
         </label>
-        <input id="pick-custom-es" type="file" accept=".json,application/json" class="sr-only-file" data-file-action="import-draft-file" data-field="questionsEs" />
+        <input id="pick-custom-es" type="file" accept=".json,application/json" class="sr-only-file" data-file-action="import-draft-file" data-field="questionsEs" ${isSubmitting || isSuccess ? 'disabled' : ''} />
 
         <label for="pick-custom-comments" class="file-picker-btn ${p.commentsText ? 'loaded' : ''}">
           <span>${p.commentsName ? `3. ${escapeHtml(p.commentsName)} ✓` : '3. Archivo comments.json (opcional)'}</span>
           ${ICONS.forum}
         </label>
-        <input id="pick-custom-comments" type="file" accept=".json,.txt,application/json,text/plain" class="sr-only-file" data-file-action="import-draft-file" data-field="comments" />
+        <input id="pick-custom-comments" type="file" accept=".json,.txt,application/json,text/plain" class="sr-only-file" data-file-action="import-draft-file" data-field="comments" ${isSubmitting || isSuccess ? 'disabled' : ''} />
+
+        ${renderInlinePrSection({
+          sendPr: Boolean(p.sendPr),
+          branchName: branchValue,
+          defaultBranchSeed: defaultBranch,
+          tokenValue: p.githubToken || '',
+          isSubmitting: isSubmitting || isSuccess,
+          localOnlyNotice: 'Solo local: si no envías la PR, este examen y sus archivos solo se verán en local en este navegador.',
+        })}
       </div>
+
+      ${renderPrFeedbackBox(p)}
+
       <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:4px;">
-        <button type="button" class="btn btn-text" data-action="close-modal">Cancelar</button>
-        <button type="button" class="btn btn-primary" data-action="submit-import-exam">Importar</button>
+        ${isSuccess
+          ? `<button type="button" class="btn btn-primary" data-action="finish-import-exam-pr">Listo</button>`
+          : `
+            <button type="button" class="btn btn-text" ${isSubmitting ? 'disabled' : ''} data-action="close-modal">Cancelar</button>
+            <button type="button" class="btn btn-primary" ${isSubmitting ? 'disabled' : ''} data-action="submit-import-exam">${p.sendPr ? 'Importar y enviar PR' : 'Importar solo en local'}</button>
+          `}
       </div>
     `;
-  } else if (state.modal === 'warn_local_comments') {
+  } else if (state.modal === 'import_comments') {
     const p = state.modalPayload || {};
+    const isSubmitting = Boolean(p.submitting);
+    const isSuccess = Boolean(p.result);
+    const defaultBranch = p.examTitle || p.examId || 'comentarios';
+    const branchValue = p.branchEdited ? p.branchName : sanitizeBranchName(defaultBranch);
+
     contentHtml = `
-      <div style="display:flex;align-items:center;gap:10px;">
-        <span class="color-tertiary">${ICONS.info}</span>
-        <h2 class="top-title">¿Añadir comentarios localmente?</h2>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
+        <h2 class="top-title">Añadir comentarios (JSON)</h2>
+        <button type="button" class="icon-btn" aria-label="Cerrar" ${isSubmitting ? 'disabled' : ''} data-action="close-modal">${ICONS.close}</button>
       </div>
-      <p style="margin:0;font-size:14px;color:var(--on-surface-variant);">
-        <strong>${escapeHtml(p.examTitle || 'Este examen')}</strong> ya tiene comentarios cargados. El archivo JSON que añadas se guardará <strong>únicamente en local</strong> en este navegador para no entrar en conflicto ni inutilizar los comentarios compartidos.
+      <p style="margin:0;font-size:13px;color:var(--on-surface-variant);">
+        Selecciona el archivo <code>comments.json</code> para <strong>${escapeHtml(p.examTitle || 'este examen')}</strong>.
       </p>
-      <div style="display:flex;justify-content:flex-end;gap:10px;">
-        <button type="button" class="btn btn-text" data-action="close-modal">Cancelar</button>
-        <button type="button" class="btn btn-primary" data-action="confirm-import-comments" data-input-id="${escapeHtml(p.inputId || '')}">Elegir JSON</button>
+      ${p.alreadyHasComments
+        ? `
+          <div class="notice-box tertiary">
+            <span style="flex-shrink:0;">${ICONS.info}</span>
+            <span>Este examen ya tiene comentarios cargados. Si los añades sin enviar PR se guardarán únicamente en local en este navegador para no entrar en conflicto con los compartidos.</span>
+          </div>
+        `
+        : ''}
+      <div style="display:flex;flex-direction:column;gap:10px;">
+        <label for="pick-modal-comments" class="file-picker-btn ${p.commentsText ? 'loaded' : ''}">
+          <span>${p.commentsName ? `${escapeHtml(p.commentsName)} ✓` : 'Seleccionar comments.json *'}</span>
+          ${ICONS.forum}
+        </label>
+        <input id="pick-modal-comments" type="file" accept=".json,.txt,application/json,text/plain" class="sr-only-file" data-file-action="import-comments-modal-file" ${isSubmitting || isSuccess ? 'disabled' : ''} />
+
+        ${renderInlinePrSection({
+          sendPr: Boolean(p.sendPr),
+          branchName: branchValue,
+          defaultBranchSeed: defaultBranch,
+          tokenValue: p.githubToken || '',
+          isSubmitting: isSubmitting || isSuccess,
+          localOnlyNotice: 'Solo local: si no envías la PR, los comentarios que subas solo se verán en local en este navegador.',
+        })}
+      </div>
+
+      ${renderPrFeedbackBox(p)}
+
+      <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:4px;">
+        ${isSuccess
+          ? `<button type="button" class="btn btn-primary" data-action="close-modal">Listo</button>`
+          : `
+            <button type="button" class="btn btn-text" ${isSubmitting ? 'disabled' : ''} data-action="close-modal">Cancelar</button>
+            <button type="button" class="btn btn-primary" ${isSubmitting || !p.commentsText ? 'disabled' : ''} data-action="submit-import-comments">${p.sendPr ? 'Añadir y enviar PR' : 'Añadir solo en local'}</button>
+          `}
       </div>
     `;
   } else if (state.modal === 'delete_exam') {
@@ -2691,47 +2943,18 @@ function renderModal() {
       </p>
       <div style="display:flex;flex-direction:column;gap:10px;">
         <div>
-          <label for="pr-repo-input" style="display:block;font-size:12px;color:var(--on-surface-variant);margin-bottom:4px;">Repositorio destino (owner/repo) *</label>
-          <input id="pr-repo-input" type="text" maxlength="120" class="text-input" placeholder="davidmaro28/tu-repositorio" value="${escapeHtml(p.repoSlug || '')}" ${isSubmitting ? 'disabled' : ''} />
-        </div>
-        <div>
           <label for="pr-branch-input" style="display:block;font-size:12px;color:var(--on-surface-variant);margin-bottom:4px;">Nombre de la rama *</label>
           <input id="pr-branch-input" type="text" maxlength="60" class="text-input" value="${escapeHtml(p.branchName || '')}" ${isSubmitting ? 'disabled' : ''} />
           <div id="pr-branch-preview" style="font-size:11.5px;color:var(--on-surface-variant);margin-top:4px;">Rama final: <code>${escapeHtml(cleanBranch)}</code> → <code>main</code></div>
         </div>
         <div>
-          <label for="pr-token-input" style="display:block;font-size:12px;color:var(--on-surface-variant);margin-bottom:4px;">Token personal GitHub (PAT)</label>
-          <input id="pr-token-input" type="password" autocomplete="off" class="text-input" placeholder="github_pat_… o ghp_…" ${isSubmitting ? 'disabled' : ''} />
+          <label for="pr-token-input" style="display:block;font-size:12px;color:var(--on-surface-variant);margin-bottom:4px;">Token personal GitHub (PAT) *</label>
+          <input id="pr-token-input" type="password" autocomplete="off" class="text-input" placeholder="github_pat_… o ghp_…" value="${escapeHtml(p.githubToken || '')}" ${isSubmitting ? 'disabled' : ''} />
           <div style="font-size:11.5px;color:var(--on-surface-variant);margin-top:4px;">Permisos: Contents (Read &amp; write) y Pull requests (Read &amp; write). Solo se usa en memoria y nunca se guarda.</div>
         </div>
       </div>
 
-      ${isSubmitting
-        ? `
-          <div class="notice-box surface" style="align-items:center;">
-            <span class="spinner" style="width:18px;height:18px;border-width:2px;flex-shrink:0;"></span>
-            <span>${escapeHtml(p.statusText || 'Creando rama y abriendo PR…')}</span>
-          </div>
-        `
-        : ''}
-
-      ${p.error
-        ? `<div class="notice-box" style="background:var(--error-container);color:var(--on-error-container);">${escapeHtml(p.error)}</div>`
-        : ''}
-
-      ${p.result
-        ? `
-          <div class="notice-box secondary" style="flex-direction:column;gap:8px;">
-            <strong style="font-size:14px;">PR #${p.result.pullRequestNumber} lista en rama '${escapeHtml(p.result.branchName)}'</strong>
-            <span>${p.result.usedFork
-              ? `Se creó un fork automático y la Pull Request quedó abierta hacia ${escapeHtml(p.result.targetRepo)} (main).`
-              : `Pull Request abierta en ${escapeHtml(p.result.targetRepo)} pendiente de tu validación en main.`}</span>
-            <a class="btn btn-primary btn-full" href="${escapeHtml(p.result.pullRequestUrl)}" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">
-              Abrir PR #${p.result.pullRequestNumber} en GitHub
-            </a>
-          </div>
-        `
-        : ''}
+      ${renderPrFeedbackBox(p)}
 
       <button type="button" class="btn btn-outlined btn-full" ${isSubmitting ? 'disabled' : ''} data-action="download-pr-zip">
         ${ICONS.download}
@@ -2813,7 +3036,7 @@ document.addEventListener('click', async (e) => {
   const action = target.dataset.action;
 
   if (action === 'backdrop-close') {
-    if (e.target === target) {
+    if (e.target === target && !state.modalPayload?.submitting) {
       state.modal = null;
       state.modalPayload = null;
       renderModal();
@@ -2847,11 +3070,26 @@ document.addEventListener('click', async (e) => {
         questionsEsName: '',
         commentsText: '',
         commentsName: '',
+        sendPr: false,
+        branchName: '',
+        branchEdited: false,
+        githubToken: '',
+        submitting: false,
+        statusText: '',
+        error: '',
+        result: null,
+        importedExamId: null,
       };
       renderModal();
       break;
     case 'submit-import-exam':
       await handleImportCustomExamSubmit();
+      break;
+    case 'finish-import-exam-pr':
+      state.modal = null;
+      state.modalPayload = null;
+      state.route = 'home';
+      render({ scrollTop: true });
       break;
     case 'ask-delete-exam': {
       const ex = getAllExams().find((item) => item.id === target.dataset.examId);
@@ -2871,8 +3109,8 @@ document.addEventListener('click', async (e) => {
         state.modal = 'share_exam_pr';
         state.modalPayload = {
           entry: ex,
-          repoSlug: localStorage.getItem(STORAGE_KEYS.GITHUB_REPO) || DEFAULT_REPO_HINT,
           branchName: sanitizeBranchName(ex.title || ex.id),
+          githubToken: '',
           submitting: false,
           statusText: '',
           error: '',
@@ -2890,7 +3128,6 @@ document.addEventListener('click', async (e) => {
       break;
     case 'request-import-comments': {
       const examId = target.dataset.examId || state.selectedExamId || DEFAULT_EXAM_ID;
-      const inputId = target.dataset.inputId;
       const entry = getAllExams().find((item) => item.id === examId);
       const hasOverride = Boolean(state.commentOverrides[examId]);
       const alreadyHasComments = Boolean(
@@ -2899,29 +3136,28 @@ document.addEventListener('click', async (e) => {
         hasOverride ||
         (state.selectedExamId === examId && state.commentsByQuestion.size > 0)
       );
-      if (alreadyHasComments) {
-        state.modal = 'warn_local_comments';
-        state.modalPayload = {
-          examId,
-          examTitle: entry?.title || examId,
-          inputId,
-        };
-        renderModal();
-      } else {
-        document.getElementById(inputId)?.click();
-      }
-      break;
-    }
-    case 'confirm-import-comments': {
-      const inputId = target.dataset.inputId;
-      state.modal = null;
-      state.modalPayload = null;
+      state.modal = 'import_comments';
+      state.modalPayload = {
+        examId,
+        examTitle: entry?.title || examId,
+        alreadyHasComments,
+        commentsText: '',
+        commentsName: '',
+        sendPr: false,
+        branchName: sanitizeBranchName(entry?.title || examId),
+        branchEdited: false,
+        githubToken: '',
+        submitting: false,
+        statusText: '',
+        error: '',
+        result: null,
+      };
       renderModal();
-      if (inputId) {
-        document.getElementById(inputId)?.click();
-      }
       break;
     }
+    case 'submit-import-comments':
+      await handleImportCommentsModalSubmit();
+      break;
     case 'clear-local-comments':
       await clearLocalCommentsOverride(target.dataset.examId || state.selectedExamId || DEFAULT_EXAM_ID);
       break;
@@ -3211,12 +3447,14 @@ document.addEventListener('change', async (e) => {
   const target = e.target;
   const fileAction = target?.dataset?.fileAction;
 
-  if (fileAction === 'import-exam-comments') {
+  if (fileAction === 'import-comments-modal-file') {
     const file = target.files?.[0];
-    const examId = target.dataset.examId || state.selectedExamId || DEFAULT_EXAM_ID;
-    target.value = '';
-    if (file) {
-      await handleImportCommentsFile(examId, file);
+    if (file && state.modalPayload) {
+      syncPrDraftFieldsFromDom();
+      state.modalPayload.commentsText = await file.text();
+      state.modalPayload.commentsName = file.name;
+      state.modalPayload.error = '';
+      renderModal();
     }
     return;
   }
@@ -3225,16 +3463,7 @@ document.addEventListener('change', async (e) => {
     const file = target.files?.[0];
     const field = target.dataset.field;
     if (file && state.modalPayload) {
-      // Preserve form text inputs before re-rendering modal
-      const titleEl = document.getElementById('import-exam-title');
-      const codeEl = document.getElementById('import-exam-code');
-      const provEl = document.getElementById('import-exam-provider');
-      const descEl = document.getElementById('import-exam-desc');
-      if (titleEl) state.modalPayload.title = titleEl.value;
-      if (codeEl) state.modalPayload.shortCode = codeEl.value;
-      if (provEl) state.modalPayload.provider = provEl.value;
-      if (descEl) state.modalPayload.description = descEl.value;
-
+      syncPrDraftFieldsFromDom();
       const text = await file.text();
       if (field === 'questions') {
         state.modalPayload.questionsText = text;
@@ -3246,6 +3475,7 @@ document.addEventListener('change', async (e) => {
         state.modalPayload.commentsText = text;
         state.modalPayload.commentsName = file.name;
       }
+      state.modalPayload.error = '';
       renderModal();
     }
     return;
@@ -3254,7 +3484,12 @@ document.addEventListener('change', async (e) => {
   const action = target?.dataset?.action;
   if (!action) return;
 
-  if (action === 'cfg-toggle-unanswered') {
+  if (action === 'toggle-inline-send-pr' && state.modalPayload) {
+    syncPrDraftFieldsFromDom();
+    state.modalPayload.sendPr = Boolean(target.checked);
+    state.modalPayload.error = '';
+    renderModal();
+  } else if (action === 'cfg-toggle-unanswered') {
     if (target.checked) {
       if (state.config.selectedPool !== PoolType.UNANSWERED_ONLY) {
         state.config.previousPoolBeforeUnanswered = state.config.selectedPool;
@@ -3290,21 +3525,46 @@ document.addEventListener('input', (e) => {
       const eff = Math.min(req, Math.max(0, avail));
       btn.textContent = eff > 0 ? `Iniciar (${eff} preguntas)` : 'Sin preguntas disponibles';
     }
-  } else if (target?.id === 'pr-branch-input' && state.modal === 'share_exam_pr' && state.modalPayload) {
+  } else if (target?.id === 'pr-branch-input' && state.modalPayload) {
+    state.modalPayload.branchEdited = true;
     state.modalPayload.branchName = target.value;
     const preview = document.getElementById('pr-branch-preview');
     if (preview) {
-      const clean = sanitizeBranchName(target.value || state.modalPayload.entry?.title || state.modalPayload.entry?.id);
+      const fallbackSeed =
+        state.modalPayload.entry?.title ||
+        state.modalPayload.entry?.id ||
+        state.modalPayload.examTitle ||
+        state.modalPayload.title ||
+        state.modalPayload.shortCode ||
+        'nuevo-examen';
+      const clean = sanitizeBranchName(target.value || fallbackSeed);
       preview.innerHTML = `Rama final: <code>${escapeHtml(clean)}</code> → <code>main</code>`;
     }
-  } else if (target?.id === 'pr-repo-input' && state.modal === 'share_exam_pr' && state.modalPayload) {
-    state.modalPayload.repoSlug = target.value;
+  } else if (target?.id === 'pr-token-input' && state.modalPayload) {
+    state.modalPayload.githubToken = target.value;
+  } else if (
+    (target?.id === 'import-exam-title' || target?.id === 'import-exam-code') &&
+    state.modal === 'import_exam' &&
+    state.modalPayload
+  ) {
+    if (target.id === 'import-exam-title') state.modalPayload.title = target.value;
+    if (target.id === 'import-exam-code') state.modalPayload.shortCode = target.value;
+    if (!state.modalPayload.branchEdited) {
+      const seed = state.modalPayload.title || state.modalPayload.shortCode || 'nuevo-examen';
+      const clean = sanitizeBranchName(seed);
+      const branchEl = document.getElementById('pr-branch-input');
+      const preview = document.getElementById('pr-branch-preview');
+      if (branchEl) branchEl.value = clean;
+      if (preview) {
+        preview.innerHTML = `Rama final: <code>${escapeHtml(clean)}</code> → <code>main</code>`;
+      }
+    }
   }
 });
 
 document.addEventListener('keydown', (e) => {
   if (state.modal) {
-    if (e.key === 'Escape') {
+    if (e.key === 'Escape' && !state.modalPayload?.submitting) {
       state.modal = null;
       state.modalPayload = null;
       renderModal();
