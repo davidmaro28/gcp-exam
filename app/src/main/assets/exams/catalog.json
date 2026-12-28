@@ -34,5 +34,17 @@
     "questionsPath": "exams/pde/questions_en.json",
     "questionsEsPath": "exams/pde/questions_es.json",
     "commentsPath": "exams/pde/comments.json"
+  },
+  {
+    "id": "pca",
+    "shortCode": "PCA",
+    "title": "Professional Cloud Architect",
+    "provider": "Google Cloud",
+    "description": "Banco importado con 332 preguntas válidas.",
+    "primaryLanguage": "EN",
+    "secondaryLanguage": "ES",
+    "questionsPath": "exams/pca/questions_en.json",
+    "questionsEsPath": "exams/pca/questions_es.json",
+    "commentsPath": "exams/pca/comments.json"
   }
 ]
