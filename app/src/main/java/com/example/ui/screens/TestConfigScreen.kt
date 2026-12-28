@@ -66,6 +66,7 @@ fun TestConfigScreen(
     failedPoolCount: Int,
     unansweredCount: Int,
     excludedCount: Int,
+    hasSpanishTranslation: Boolean,
     initialPool: PoolType,
     initialSelectionRandom: Boolean,
     configError: String?,
@@ -462,7 +463,7 @@ fun TestConfigScreen(
                 }
 
                 // 4. Excluded note
-                if (excludedCount > 0) {
+                if (excludedCount > 0 || hasSpanishTranslation) {
                     item {
                         Row(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -473,8 +474,18 @@ fun TestConfigScreen(
                                 contentDescription = null,
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
+                            val langText = if (hasSpanishTranslation) {
+                                "Idioma principal: inglés (puedes cambiar a castellano en cualquier pregunta sin salir del test)."
+                            } else {
+                                "Idioma del banco: inglés."
+                            }
+                            val exclText = if (excludedCount > 0) {
+                                " $excludedCount preguntas empatadas o sin votos excluidas."
+                            } else {
+                                ""
+                            }
                             Text(
-                                text = "Idioma principal: inglés (puedes cambiar a castellano en cualquier pregunta sin salir del test). $excludedCount preguntas empatadas o sin votos excluidas.",
+                                text = "$langText$exclText",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )

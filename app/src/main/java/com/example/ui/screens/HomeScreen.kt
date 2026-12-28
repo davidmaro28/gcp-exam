@@ -1,5 +1,8 @@
 package com.example.ui.screens
 
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -28,12 +31,15 @@ import androidx.compose.material.icons.outlined.AllInclusive
 import androidx.compose.material.icons.outlined.CloudDone
 import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.material.icons.outlined.ErrorOutline
+import androidx.compose.material.icons.outlined.Forum
+import androidx.compose.material.icons.outlined.GridView
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.RadioButtonUnchecked
 import androidx.compose.material.icons.outlined.Shuffle
 import androidx.compose.material.icons.outlined.Translate
 import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material.icons.outlined.UploadFile
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
@@ -45,12 +51,16 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -80,51 +90,90 @@ import com.google.firebase.auth.FirebaseUser
 fun HomeScreen(
     uiState: HomeUiState,
     currentUser: FirebaseUser?,
+    onOpenExamsHub: () -> Unit,
     onResumeSession: (String) -> Unit,
     onOpenConfigurator: (presetPool: PoolType?, presetSelectionRandom: Boolean?) -> Unit,
     onOpenTranslationRegistry: () -> Unit,
     onOpenSyncSheet: () -> Unit,
+    onImportCommentsUri: (Uri) -> Unit,
+    onClearCommentsStatus: () -> Unit,
 ) {
     var showExcludedDialog by remember { mutableStateOf(false) }
+    val snackbarHostState = remember { SnackbarHostState() }
+    val commentsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            onImportCommentsUri(uri)
+        }
+    }
+
+    LaunchedEffect(uiState.commentsStatusMessage) {
+        val msg = uiState.commentsStatusMessage
+        if (!msg.isNullOrBlank()) {
+            snackbarHostState.showSnackbar(msg)
+            onClearCommentsStatus()
+        }
+    }
 
     val bgTop = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.28f)
     val bgBottom = MaterialTheme.colorScheme.background
 
     Scaffold(
         contentWindowInsets = WindowInsets.safeDrawing,
+        snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
         topBar = {
             TopAppBar(
+                navigationIcon = {
+                    IconButton(
+                        onClick = onOpenExamsHub,
+                        modifier = Modifier.testTag("open_exams_hub_button"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.GridView,
+                            contentDescription = stringResource(R.string.exams_hub_switch),
+                        )
+                    }
+                },
                 title = {
                     Column {
                         Text(
-                            text = stringResource(R.string.app_name),
-                            style = MaterialTheme.typography.titleLarge,
+                            text = uiState.activeExam?.title ?: stringResource(R.string.app_name),
+                            style = MaterialTheme.typography.titleMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                         Text(
-                            text = stringResource(R.string.app_subtitle),
+                            text = uiState.activeExam?.let {
+                                "${it.shortCode} · ${it.provider}"
+                            } ?: stringResource(R.string.app_subtitle),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 },
                 actions = {
-                    IconButton(
-                        onClick = onOpenTranslationRegistry,
-                        modifier = Modifier.testTag("open_translations_button"),
-                    ) {
-                        BadgedBox(
-                            badge = {
-                                if (uiState.openTranslationReportsCount > 0) {
-                                    Badge {
-                                        Text(uiState.openTranslationReportsCount.toString())
-                                    }
-                                }
-                            },
+                    if (uiState.bankSummary?.hasSpanishTranslation != false) {
+                        IconButton(
+                            onClick = onOpenTranslationRegistry,
+                            modifier = Modifier.testTag("open_translations_button"),
                         ) {
-                            Icon(
-                                imageVector = Icons.Outlined.Translate,
-                                contentDescription = stringResource(R.string.home_translations_action),
-                            )
+                            BadgedBox(
+                                badge = {
+                                    if (uiState.openTranslationReportsCount > 0) {
+                                        Badge {
+                                            Text(uiState.openTranslationReportsCount.toString())
+                                        }
+                                    }
+                                },
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Translate,
+                                    contentDescription = stringResource(R.string.home_translations_action),
+                                )
+                            }
                         }
                     }
                     IconButton(
@@ -184,7 +233,7 @@ fun HomeScreen(
                         ) {
                             CircularProgressIndicator()
                             Text(
-                                text = "Cargando banco bilingüe ACE…",
+                                text = "Cargando banco de preguntas…",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -327,7 +376,21 @@ fun HomeScreen(
                             }
                         }
 
-                        // 4. Excluded questions transparency notice
+                        // 4. Community comments.txt loader card
+                        item {
+                            CommentsFileStatusCard(
+                                loadedQuestionCount = uiState.loadedCommentsQuestionCount,
+                                hasImportedOverride = uiState.hasImportedCommentsOverride,
+                                onImportComments = {
+                                    commentsLauncher.launch(
+                                        arrayOf("application/json", "text/plain", "*/*")
+                                    )
+                                },
+                                onSwitchExam = onOpenExamsHub,
+                            )
+                        }
+
+                        // 5. Excluded questions transparency notice
                         if (bank != null && bank.excludedQuestions.isNotEmpty()) {
                             item {
                                 ExcludedNoticeCard(
@@ -338,7 +401,7 @@ fun HomeScreen(
                             }
                         }
 
-                        // 5. Primary CTA
+                        // 6. Primary CTA
                         item {
                             Button(
                                 onClick = { onOpenConfigurator(null, null) },
@@ -622,6 +685,89 @@ private fun ModeLaunchCard(
 }
 
 @Composable
+private fun CommentsFileStatusCard(
+    loadedQuestionCount: Int,
+    hasImportedOverride: Boolean,
+    onImportComments: () -> Unit,
+    onSwitchExam: () -> Unit,
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.medium,
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+        ),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Forum,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Comentarios de comunidad (comments.txt)",
+                        style = MaterialTheme.typography.titleSmall,
+                    )
+                    Text(
+                        text = if (loadedQuestionCount > 0) {
+                            val source = if (hasImportedOverride) "archivo importado" else "archivo incluido"
+                            "$loadedQuestionCount pregunta(s) con comentarios cargados ($source). Se muestran bajo demanda tras responder."
+                        } else {
+                            "Sin archivo comments.txt cargado todavía para este examen."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedButton(
+                    onClick = onImportComments,
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("home_import_comments_button"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.UploadFile,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text("Cargar comments.txt")
+                }
+                OutlinedButton(
+                    onClick = onSwitchExam,
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("home_switch_exam_button"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.GridView,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text("Exámenes")
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun ExcludedNoticeCard(
     tiedCount: Int,
     noVotesCount: Int,
@@ -653,7 +799,7 @@ private fun ExcludedNoticeCard(
                     color = MaterialTheme.colorScheme.onTertiaryContainer,
                 )
                 Text(
-                    text = "$tiedCount con empate comunitario y $noVotesCount sin votos (#367). Toca para ver el detalle.",
+                    text = "$tiedCount con empate comunitario y $noVotesCount sin votos. Toca para ver el detalle.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.85f),
                 )

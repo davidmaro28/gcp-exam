@@ -1,6 +1,8 @@
 <resources>
-    <string name="app_name">ACE Exam</string>
-    <string name="app_subtitle">Google Associate Cloud Engineer</string>
+    <string name="app_name">Exam Prep</string>
+    <string name="app_subtitle">Simulador de certificaciones</string>
+    <string name="exams_hub_title">Exámenes disponibles</string>
+    <string name="exams_hub_switch">Cambiar examen</string>
     <string name="home_resume_title">Sesión en curso</string>
     <string name="home_resume_cta">Continuar donde lo dejé</string>
     <string name="home_new_test_cta">Configurar nuevo test</string>

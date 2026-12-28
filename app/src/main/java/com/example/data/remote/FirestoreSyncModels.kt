@@ -11,6 +11,7 @@ import com.google.firebase.firestore.ServerTimestamp
 @IgnoreExtraProperties
 data class FirestoreQuestionProgress(
     @DocumentId val id: String = "",
+    val examId: String = "ace",
     val questionNumber: Long = 0L,
     val everFailed: Boolean = false,
     val currentStatus: String = "UNSEEN",
@@ -21,7 +22,13 @@ data class FirestoreQuestionProgress(
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null,
 ) {
+    fun effectiveExamId(): String {
+        if (examId.isNotBlank()) return examId
+        return if (id.contains("__q_")) id.substringBefore("__q_").ifBlank { "ace" } else "ace"
+    }
+
     fun toCreateMap(): Map<String, Any> = mapOf(
+        "examId" to effectiveExamId(),
         "questionNumber" to questionNumber.toInt(),
         "everFailed" to everFailed,
         "currentStatus" to currentStatus,
@@ -48,6 +55,7 @@ data class FirestoreQuestionProgress(
 @IgnoreExtraProperties
 data class FirestoreTestSession(
     @DocumentId val id: String = "",
+    val examId: String = "ace",
     val mode: String = "PRACTICE",
     val poolType: String = "ALL",
     val selectionType: String = "RANDOM",
@@ -61,7 +69,10 @@ data class FirestoreTestSession(
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null,
 ) {
+    fun effectiveExamId(): String = examId.ifBlank { "ace" }
+
     fun toCreateMap(): Map<String, Any> = mapOf(
+        "examId" to effectiveExamId(),
         "mode" to mode,
         "poolType" to poolType,
         "selectionType" to selectionType,
@@ -91,6 +102,7 @@ data class FirestoreTestSession(
 @IgnoreExtraProperties
 data class FirestoreTranslationReport(
     @DocumentId val id: String = "",
+    val examId: String = "ace",
     val questionNumber: Long = 0L,
     val affectedPart: String = "BOTH",
     val userNote: String = "",
@@ -103,7 +115,10 @@ data class FirestoreTranslationReport(
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null,
 ) {
+    fun effectiveExamId(): String = examId.ifBlank { "ace" }
+
     fun toCreateMap(): Map<String, Any> = mapOf(
+        "examId" to effectiveExamId(),
         "questionNumber" to questionNumber.toInt(),
         "affectedPart" to affectedPart,
         "userNote" to userNote.take(1000),

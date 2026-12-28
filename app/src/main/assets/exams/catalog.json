@@ -1,0 +1,14 @@
+[
+  {
+    "id": "ace",
+    "shortCode": "ACE",
+    "title": "Google Associate Cloud Engineer",
+    "provider": "Google Cloud",
+    "description": "Simulador bilingüe (EN/ES) con votos de la comunidad, respuestas verificadas y comentarios detallados bajo demanda.",
+    "primaryLanguage": "EN",
+    "secondaryLanguage": "ES",
+    "questionsPath": "exams/ace/questions_en.json",
+    "questionsEsPath": "exams/ace/questions_es.json",
+    "commentsPath": "exams/ace/comments.txt"
+  }
+]

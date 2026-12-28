@@ -3,6 +3,25 @@ package com.example.model
 import com.squareup.moshi.JsonClass
 
 @JsonClass(generateAdapter = true)
+data class ExamCatalogEntry(
+    val id: String = "",
+    val shortCode: String = "",
+    val title: String = "",
+    val provider: String = "",
+    val description: String = "",
+    val primaryLanguage: String = "EN",
+    val secondaryLanguage: String? = null,
+    val questionsPath: String = "",
+    val questionsEsPath: String? = null,
+    val commentsPath: String? = null,
+    val isCustom: Boolean = false,
+    val hasImportedCommentsOverride: Boolean = false,
+) {
+    val hasSecondaryLanguage: Boolean
+        get() = !questionsEsPath.isNullOrBlank() || !secondaryLanguage.isNullOrBlank()
+}
+
+@JsonClass(generateAdapter = true)
 data class RawChoice(
     val key: String = "",
     val text: String = "",
@@ -28,6 +47,28 @@ data class RawQuestionEs(
     val number: Int = 0,
     val text: String = "",
     val choices: List<RawChoice> = emptyList(),
+)
+
+@JsonClass(generateAdapter = true)
+data class RawQuestionComment(
+    val id: String = "",
+    val author: String = "",
+    val date: String = "",
+    val text: String = "",
+    val selected: List<String> = emptyList(),
+    val upvotes: String = "",
+    val reply: Boolean = false,
+)
+
+data class QuestionComment(
+    val id: String,
+    val author: String,
+    val date: String,
+    val text: String,
+    val selectedAnswers: List<String>,
+    val upvotesCount: Int,
+    val upvotesLabel: String,
+    val isReply: Boolean,
 )
 
 data class QuestionChoice(
@@ -81,10 +122,12 @@ data class QuestionItem(
 }
 
 data class QuestionBankSummary(
+    val examId: String = "ace",
     val eligibleQuestions: List<QuestionItem>,
     val questionsByNumber: Map<Int, QuestionItem>,
     val excludedQuestions: List<ExcludedQuestionInfo>,
     val totalRawCount: Int,
+    val hasSpanishTranslation: Boolean = true,
 ) {
     val tiedCount: Int
         get() = excludedQuestions.count { it.reason == ExclusionReason.TIE }

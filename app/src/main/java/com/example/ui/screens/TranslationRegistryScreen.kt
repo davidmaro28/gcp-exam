@@ -120,7 +120,7 @@ fun TranslationRegistryScreen(
                                 onRequestExportJson { json ->
                                     val shareIntent = Intent(Intent.ACTION_SEND).apply {
                                         type = "text/plain"
-                                        putExtra(Intent.EXTRA_SUBJECT, "ACE Exam - Errores de traducción")
+                                        putExtra(Intent.EXTRA_SUBJECT, "Exam Prep - Errores de traducción")
                                         putExtra(Intent.EXTRA_TEXT, json)
                                     }
                                     context.startActivity(
@@ -229,6 +229,17 @@ fun TranslationRegistryScreen(
                                             text = "Pregunta #${report.questionNumber}",
                                             style = MonoStatTextStyle,
                                         )
+                                        Surface(
+                                            shape = RoundedCornerShape(8.dp),
+                                            color = MaterialTheme.colorScheme.surfaceVariant,
+                                        ) {
+                                            Text(
+                                                text = report.examId.ifBlank { "ace" }.uppercase(),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                                            )
+                                        }
                                         Surface(
                                             shape = RoundedCornerShape(8.dp),
                                             color = MaterialTheme.colorScheme.primaryContainer,

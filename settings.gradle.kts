@@ -22,6 +22,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "ACE Exam"
+rootProject.name = "Exam Prep"
 
 include(":app")

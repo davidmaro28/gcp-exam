@@ -85,6 +85,7 @@ import com.example.model.QuestionChoice
 import com.example.model.QuestionEvaluation
 import com.example.model.QuestionItem
 import com.example.model.TestMode
+import com.example.ui.components.CommunityCommentsSection
 import com.example.ui.components.CommunityVotesCard
 import com.example.ui.components.LanguageTogglePill
 import com.example.ui.components.ManualOverrideButtonsRow
@@ -205,16 +206,19 @@ fun ActiveTestScreen(
                                 LanguageTogglePill(
                                     selectedLanguage = session.displayLanguage,
                                     onSelect = onSelectLanguage,
+                                    hasSpanishTranslation = uiState.hasSpanishTranslation,
                                     testTagPrefix = "active_lang",
                                 )
-                                IconButton(
-                                    onClick = { showReportDialog = true },
-                                    modifier = Modifier.testTag("flag_translation_button"),
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Outlined.Flag,
-                                        contentDescription = stringResource(R.string.report_translation),
-                                    )
+                                if (uiState.hasSpanishTranslation) {
+                                    IconButton(
+                                        onClick = { showReportDialog = true },
+                                        modifier = Modifier.testTag("flag_translation_button"),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Outlined.Flag,
+                                            contentDescription = stringResource(R.string.report_translation),
+                                        )
+                                    }
                                 }
                                 IconButton(
                                     onClick = { showNavigatorSheet = true },
@@ -567,6 +571,13 @@ fun ActiveTestScreen(
                                         onMarkFailed = { onMarkFailed(question.number) },
                                         onMarkCorrect = { onMarkCorrect(question.number) },
                                         testTagPrefix = "practice",
+                                    )
+
+                                    // On-demand community comments: shown ONLY after checking the question, collapsed by default
+                                    CommunityCommentsSection(
+                                        questionNumber = question.number,
+                                        comments = uiState.commentsByQuestion[question.number].orEmpty(),
+                                        testTagPrefix = "practice_comments",
                                     )
                                 }
                             }

@@ -1,5 +1,6 @@
 package com.example.ui.viewmodel
 
+import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.AceRepository
@@ -9,9 +10,11 @@ import com.example.data.local.QuestionProgressEntity
 import com.example.data.local.TranslationReportEntity
 import com.example.model.AffectedTranslationPart
 import com.example.model.DisplayLanguage
+import com.example.model.ExamCatalogEntry
 import com.example.model.ManualOverride
 import com.example.model.PoolType
 import com.example.model.QuestionBankSummary
+import com.example.model.QuestionComment
 import com.example.model.QuestionEvaluation
 import com.example.model.QuestionItem
 import com.example.model.QuestionOutcomeStatus
@@ -25,9 +28,169 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
+data class ExamHubCardItem(
+    val entry: ExamCatalogEntry,
+    val isDefaultSelected: Boolean,
+    val attemptedCount: Int,
+    val masteredCount: Int,
+    val failedCount: Int,
+    val hasActiveSession: Boolean,
+    val activeSessionLabel: String?,
+)
+
+data class ExamsHubUiState(
+    val hasInitialized: Boolean = false,
+    val selectedExamId: String? = null,
+    val exams: List<ExamHubCardItem> = emptyList(),
+    val syncStatus: SyncStatusState = SyncStatusState.Idle,
+    val isBusy: Boolean = false,
+    val statusMessage: String? = null,
+    val errorMessage: String? = null,
+)
+
+class ExamsHubViewModel(
+    private val repository: AceRepository,
+) : ViewModel() {
+
+    private val _isBusy = MutableStateFlow(false)
+    private val _statusMessage = MutableStateFlow<String?>(null)
+    private val _errorMessage = MutableStateFlow<String?>(null)
+
+    private val hubCatalogFlow = combine(
+        repository.hasInitialized,
+        repository.selectedExamId,
+        repository.availableExams,
+        repository.allProgressByExam,
+        repository.allActiveSessionsByExam,
+    ) { hasInit, selectedId, exams, progressMap, activeSessions ->
+        exams.map { entry ->
+            val progressList = progressMap[entry.id].orEmpty()
+            val mastered = progressList.count {
+                QuestionEvaluation.effectiveStatus(it) == QuestionOutcomeStatus.CORRECT
+            }
+            val failed = progressList.count {
+                QuestionEvaluation.isInFailedPool(it)
+            }
+            val attempted = progressList.count {
+                !QuestionEvaluation.isUnanswered(it)
+            }
+            val activeSession = activeSessions[entry.id]
+            val activeLabel = activeSession?.let {
+                "${it.mode.labelEs} · ${it.currentIndex + 1}/${it.questionNumbers.size}"
+            }
+            ExamHubCardItem(
+                entry = entry,
+                isDefaultSelected = entry.id == selectedId,
+                attemptedCount = attempted,
+                masteredCount = mastered,
+                failedCount = failed,
+                hasActiveSession = activeSession != null,
+                activeSessionLabel = activeLabel,
+            )
+        }.let { items -> Triple(hasInit, selectedId, items) }
+    }
+
+    val uiState: StateFlow<ExamsHubUiState> = combine(
+        hubCatalogFlow,
+        repository.syncStatus,
+        _isBusy,
+        _statusMessage,
+        _errorMessage,
+    ) { catalogTriple, syncStatus, isBusy, statusMsg, errorMsg ->
+        ExamsHubUiState(
+            hasInitialized = catalogTriple.first,
+            selectedExamId = catalogTriple.second,
+            exams = catalogTriple.third,
+            syncStatus = syncStatus,
+            isBusy = isBusy,
+            statusMessage = statusMsg,
+            errorMessage = errorMsg,
+        )
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000L),
+        initialValue = ExamsHubUiState(),
+    )
+
+    fun selectExam(examId: String, onSelected: () -> Unit) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            _errorMessage.value = null
+            val res = repository.selectExam(examId)
+            _isBusy.value = false
+            res.onSuccess {
+                onSelected()
+            }.onFailure { err ->
+                _errorMessage.value = err.localizedMessage ?: "No se pudo abrir el examen."
+            }
+        }
+    }
+
+    fun importCommentsForExam(examId: String, uri: Uri) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            _errorMessage.value = null
+            _statusMessage.value = null
+            val res = repository.importCommentsForExam(examId, uri)
+            _isBusy.value = false
+            res.onSuccess { count ->
+                _statusMessage.value = "Comentarios importados: $count preguntas con hilos en '$examId'."
+            }.onFailure { err ->
+                _errorMessage.value = err.localizedMessage ?: "El archivo no tiene un formato de comentarios válido."
+            }
+        }
+    }
+
+    fun importCustomExam(
+        title: String,
+        shortCode: String,
+        provider: String,
+        description: String,
+        questionsUri: Uri,
+        questionsEsUri: Uri?,
+        commentsUri: Uri?,
+        onImported: () -> Unit,
+    ) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            _errorMessage.value = null
+            _statusMessage.value = null
+            val res = repository.importCustomExam(
+                title = title,
+                shortCode = shortCode,
+                provider = provider,
+                description = description,
+                questionsUri = questionsUri,
+                questionsEsUri = questionsEsUri,
+                commentsUri = commentsUri,
+            )
+            _isBusy.value = false
+            res.onSuccess { entry ->
+                _statusMessage.value = "Examen '${entry.title}' importado y seleccionado."
+                onImported()
+            }.onFailure { err ->
+                _errorMessage.value = err.localizedMessage ?: "No se pudo importar el examen JSON."
+            }
+        }
+    }
+
+    fun deleteCustomExam(examId: String) {
+        viewModelScope.launch {
+            repository.deleteCustomExam(examId)
+            _statusMessage.value = "Examen personalizado eliminado."
+        }
+    }
+
+    fun clearMessages() {
+        _statusMessage.value = null
+        _errorMessage.value = null
+    }
+}
+
 data class HomeUiState(
     val isLoading: Boolean = true,
     val loadError: String? = null,
+    val activeExam: ExamCatalogEntry? = null,
     val bankSummary: QuestionBankSummary? = null,
     val activeSession: DecodedTestSession? = null,
     val failedPoolCount: Int = 0,
@@ -35,6 +198,9 @@ data class HomeUiState(
     val attemptedCount: Int = 0,
     val unansweredCount: Int = 0,
     val openTranslationReportsCount: Int = 0,
+    val loadedCommentsQuestionCount: Int = 0,
+    val hasImportedCommentsOverride: Boolean = false,
+    val commentsStatusMessage: String? = null,
     val syncStatus: SyncStatusState = SyncStatusState.Idle,
 )
 
@@ -45,23 +211,46 @@ class HomeViewModel(
     private val _configError = MutableStateFlow<String?>(null)
     val configError: StateFlow<String?> = _configError.asStateFlow()
 
-    val uiState: StateFlow<HomeUiState> = combine(
+    private val _commentsStatusMessage = MutableStateFlow<String?>(null)
+
+    private val bankDetailsFlow = combine(
+        repository.activeExam,
         repository.questionBank,
         repository.bankLoadError,
+        repository.commentsByQuestion,
+        repository.hasImportedCommentsOverride,
+    ) { activeExam, bank, loadErr, commentsMap, hasOverride ->
+        HomeBankSnapshot(
+            activeExam = activeExam,
+            bank = bank,
+            loadError = loadErr,
+            commentsQuestionCount = commentsMap.size,
+            hasImportedCommentsOverride = hasOverride,
+        )
+    }
+
+    private val userProgressFlow = combine(
         repository.progressByQuestion,
         repository.activeSession,
         repository.translationReports,
         repository.syncStatus,
-    ) { values ->
-        val bank = values[0] as QuestionBankSummary?
-        val loadErr = values[1] as String?
-        @Suppress("UNCHECKED_CAST")
-        val progress = values[2] as Map<Int, QuestionProgressEntity>
-        val activeSession = values[3] as DecodedTestSession?
-        @Suppress("UNCHECKED_CAST")
-        val reports = values[4] as List<TranslationReportEntity>
-        val syncStatus = values[5] as SyncStatusState
+        _commentsStatusMessage,
+    ) { progress, activeSession, reports, syncStatus, commentsStatus ->
+        HomeProgressSnapshot(
+            progress = progress,
+            activeSession = activeSession,
+            reports = reports,
+            syncStatus = syncStatus,
+            commentsStatusMessage = commentsStatus,
+        )
+    }
 
+    val uiState: StateFlow<HomeUiState> = combine(
+        bankDetailsFlow,
+        userProgressFlow,
+    ) { bankSnap, progSnap ->
+        val bank = bankSnap.bank
+        val progress = progSnap.progress
         val eligible = bank?.eligibleQuestions.orEmpty()
         val failedCount = eligible.count { QuestionEvaluation.isInFailedPool(progress[it.number]) }
         val masteredCount = eligible.count {
@@ -69,19 +258,23 @@ class HomeViewModel(
         }
         val unansweredCount = eligible.count { QuestionEvaluation.isUnanswered(progress[it.number]) }
         val attemptedCount = eligible.size - unansweredCount
-        val openReports = reports.count { it.status != "REVIEWED" }
+        val openReports = progSnap.reports.count { it.status != "REVIEWED" }
 
         HomeUiState(
-            isLoading = bank == null && loadErr == null,
-            loadError = loadErr,
+            isLoading = bank == null && bankSnap.loadError == null,
+            loadError = bankSnap.loadError,
+            activeExam = bankSnap.activeExam,
             bankSummary = bank,
-            activeSession = activeSession,
+            activeSession = progSnap.activeSession,
             failedPoolCount = failedCount,
             masteredCount = masteredCount,
             attemptedCount = attemptedCount,
             unansweredCount = unansweredCount,
             openTranslationReportsCount = openReports,
-            syncStatus = syncStatus,
+            loadedCommentsQuestionCount = bankSnap.commentsQuestionCount,
+            hasImportedCommentsOverride = bankSnap.hasImportedCommentsOverride,
+            commentsStatusMessage = progSnap.commentsStatusMessage,
+            syncStatus = progSnap.syncStatus,
         )
     }.stateIn(
         scope = viewModelScope,
@@ -114,6 +307,24 @@ class HomeViewModel(
         }
     }
 
+    fun importCommentsForActiveExam(uri: Uri) {
+        val examId = repository.selectedExamId.value ?: AceRepository.DEFAULT_EXAM_ID
+        viewModelScope.launch {
+            _commentsStatusMessage.value = null
+            val result = repository.importCommentsForExam(examId, uri)
+            result.onSuccess { count ->
+                _commentsStatusMessage.value = "Archivo comments.txt cargado ($count preguntas con comentarios)."
+            }.onFailure { err ->
+                _commentsStatusMessage.value =
+                    "Error al leer comments.txt: ${err.localizedMessage ?: "formato inválido"}"
+            }
+        }
+    }
+
+    fun clearCommentsStatus() {
+        _commentsStatusMessage.value = null
+    }
+
     fun clearConfigError() {
         _configError.value = null
     }
@@ -129,6 +340,22 @@ class HomeViewModel(
     }
 }
 
+private data class HomeBankSnapshot(
+    val activeExam: ExamCatalogEntry?,
+    val bank: QuestionBankSummary?,
+    val loadError: String?,
+    val commentsQuestionCount: Int,
+    val hasImportedCommentsOverride: Boolean,
+)
+
+private data class HomeProgressSnapshot(
+    val progress: Map<Int, QuestionProgressEntity>,
+    val activeSession: DecodedTestSession?,
+    val reports: List<TranslationReportEntity>,
+    val syncStatus: SyncStatusState,
+    val commentsStatusMessage: String?,
+)
+
 sealed interface TestSessionUiState {
     data object Loading : TestSessionUiState
     data class NotFound(val message: String) : TestSessionUiState
@@ -137,6 +364,8 @@ sealed interface TestSessionUiState {
         val questions: List<QuestionItem>,
         val currentQuestion: QuestionItem,
         val progressByQuestion: Map<Int, QuestionProgressEntity>,
+        val commentsByQuestion: Map<Int, List<QuestionComment>>,
+        val hasSpanishTranslation: Boolean,
         val answeredCount: Int,
     ) : TestSessionUiState
 }
@@ -153,12 +382,16 @@ class TestSessionViewModel(
         repository.observeSession(sessionId),
         repository.questionBank,
         repository.progressByQuestion,
-    ) { session, bank, progress ->
+        repository.commentsByQuestion,
+    ) { session, bank, progress, comments ->
         if (bank == null) {
             return@combine TestSessionUiState.Loading
         }
         if (session == null) {
             return@combine TestSessionUiState.NotFound("No se encontró la sesión solicitada.")
+        }
+        if (bank.examId != session.examId) {
+            return@combine TestSessionUiState.Loading
         }
         val questions = session.questionNumbers.mapNotNull { bank.questionsByNumber[it] }
         if (questions.isEmpty()) {
@@ -172,6 +405,8 @@ class TestSessionViewModel(
             questions = questions,
             currentQuestion = currentQuestion,
             progressByQuestion = progress,
+            commentsByQuestion = comments,
+            hasSpanishTranslation = bank.hasSpanishTranslation,
             answeredCount = answeredCount,
         )
     }.stateIn(
@@ -255,15 +490,25 @@ class TestSessionViewModel(
     }
 
     fun markQuestionAsFailed(questionNumber: Int) {
+        val ready = uiState.value as? TestSessionUiState.Ready
         viewModelScope.launch {
-            repository.applyManualOverride(questionNumber, ManualOverride.FORCED_FAILED)
+            repository.applyManualOverride(
+                questionNumber = questionNumber,
+                override = ManualOverride.FORCED_FAILED,
+                examIdOverride = ready?.session?.examId,
+            )
             _toastMessage.value = "Pregunta #$questionNumber añadida a tu lista de falladas."
         }
     }
 
     fun markQuestionAsCorrect(questionNumber: Int) {
+        val ready = uiState.value as? TestSessionUiState.Ready
         viewModelScope.launch {
-            repository.applyManualOverride(questionNumber, ManualOverride.FORCED_CORRECT)
+            repository.applyManualOverride(
+                questionNumber = questionNumber,
+                override = ManualOverride.FORCED_CORRECT,
+                examIdOverride = ready?.session?.examId,
+            )
             _toastMessage.value = "Pregunta #$questionNumber marcada como correcta."
         }
     }
@@ -273,8 +518,14 @@ class TestSessionViewModel(
         affectedPart: AffectedTranslationPart,
         note: String,
     ) {
+        val ready = uiState.value as? TestSessionUiState.Ready
         viewModelScope.launch {
-            repository.createTranslationReport(question, affectedPart, note)
+            repository.createTranslationReport(
+                question = question,
+                affectedPart = affectedPart,
+                userNote = note,
+                examIdOverride = ready?.session?.examId,
+            )
             _toastMessage.value = "Error de traducción guardado en el registro (#${question.number})."
         }
     }

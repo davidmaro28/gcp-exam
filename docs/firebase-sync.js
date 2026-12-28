@@ -1,6 +1,7 @@
 // Firebase Auth (Google OAuth) & Cloud Firestore Sync (1:1 with Android CloudSyncRepository.kt)
 // Zero Analytics, zero tracking. Uses the exact same Firebase project and Enterprise Firestore database.
 
+import { progressStorageKey } from './domain.js';
 import { initializeApp } from 'https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js';
 import {
   getAuth,
@@ -94,6 +95,7 @@ export function formatAuthErrorEs(err) {
 
 export function buildProgressCreatePayload(record, timestampSentinel) {
   return {
+    examId: String(record.examId || 'ace').trim() || 'ace',
     questionNumber: Math.trunc(Number(record.questionNumber)),
     everFailed: Boolean(record.everFailed),
     currentStatus: String(record.currentStatus || 'UNSEEN'),
@@ -122,6 +124,7 @@ export function buildSessionCreatePayload(session, timestampSentinel) {
   const qNums = (session.questionNumbers || []).map((n) => Math.trunc(Number(n)));
   const maxIdx = Math.max(0, qNums.length - 1);
   return {
+    examId: String(session.examId || 'ace').trim() || 'ace',
     mode: String(session.mode || 'PRACTICE'),
     poolType: String(session.poolType || 'ALL'),
     selectionType: String(session.selectionType || 'RANDOM'),
@@ -157,6 +160,7 @@ export function buildSessionUpdatePayload(session, timestampSentinel) {
 
 export function buildReportCreatePayload(report, timestampSentinel) {
   return {
+    examId: String(report.examId || 'ace').trim() || 'ace',
     questionNumber: Math.trunc(Number(report.questionNumber)),
     affectedPart: String(report.affectedPart || 'BOTH'),
     userNote: String(report.userNote || '').slice(0, 1000),
@@ -188,9 +192,18 @@ export function buildReportMarkReviewedPayload(report, timestampSentinel) {
   };
 }
 
+function inferExamIdFromProgressDoc(docId, data) {
+  const explicit = String(data?.examId || '').trim();
+  if (explicit) return explicit;
+  const idx = String(docId || '').indexOf('__q_');
+  if (idx > 0) return docId.slice(0, idx);
+  return 'ace';
+}
+
 function docToProgressRecord(snap) {
   const d = snap.data({ serverTimestamps: 'estimate' });
   return {
+    examId: inferExamIdFromProgressDoc(snap.id, d),
     questionNumber: Number(d.questionNumber),
     everFailed: Boolean(d.everFailed),
     currentStatus: String(d.currentStatus || 'UNSEEN'),
@@ -210,6 +223,7 @@ function docToSessionRecord(snap) {
   const createdMs = d.createdAt?.toMillis ? d.createdAt.toMillis() : Number(d.clientUpdatedAt || Date.now());
   return {
     sessionId: snap.id,
+    examId: String(d.examId || '').trim() || 'ace',
     mode: String(d.mode || 'PRACTICE'),
     poolType: String(d.poolType || 'ALL'),
     selectionType: String(d.selectionType || 'RANDOM'),
@@ -229,6 +243,7 @@ function docToReportRecord(snap) {
   const createdMs = d.createdAt?.toMillis ? d.createdAt.toMillis() : Number(d.clientUpdatedAt || Date.now());
   return {
     reportId: snap.id,
+    examId: String(d.examId || '').trim() || 'ace',
     questionNumber: Number(d.questionNumber),
     affectedPart: String(d.affectedPart || 'BOTH'),
     userNote: String(d.userNote || ''),
@@ -259,7 +274,7 @@ export async function fetchAllCloudData(expectedUid) {
   const progressMap = {};
   progressSnap.forEach((docSnap) => {
     const rec = docToProgressRecord(docSnap);
-    progressMap[String(rec.questionNumber)] = rec;
+    progressMap[progressStorageKey(rec.examId, rec.questionNumber)] = rec;
   });
 
   const sessionsMap = {};
@@ -281,7 +296,8 @@ export async function pushQuestionProgress(expectedUid, record) {
   const uid = auth.currentUser?.uid;
   if (!uid || uid !== expectedUid) return false;
 
-  const docId = `q_${record.questionNumber}`;
+  const examId = String(record.examId || 'ace').trim() || 'ace';
+  const docId = examId === 'ace' ? `q_${record.questionNumber}` : `${examId}__q_${record.questionNumber}`;
   const docRef = doc(db, 'users', uid, 'question_progress', docId);
   const existing = await getDoc(docRef);
   if (existing.exists()) {
@@ -297,7 +313,7 @@ export async function pushQuestionProgress(expectedUid, record) {
 export async function pushTestSession(expectedUid, session) {
   const uid = auth.currentUser?.uid;
   if (!uid || uid !== expectedUid) return false;
-  if (!session.questionNumbers || session.questionNumbers.length === 0 || session.questionNumbers.length > 500) {
+  if (!session.questionNumbers || session.questionNumbers.length === 0 || session.questionNumbers.length > 1500) {
     return false;
   }
 
@@ -354,7 +370,7 @@ export function listenToUserCloudCollections(uid, { onProgress, onSessions, onRe
       const map = {};
       snap.forEach((docSnap) => {
         const rec = docToProgressRecord(docSnap);
-        map[String(rec.questionNumber)] = rec;
+        map[progressStorageKey(rec.examId, rec.questionNumber)] = rec;
       });
       onProgress(map);
     },

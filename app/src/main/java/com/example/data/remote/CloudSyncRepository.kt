@@ -15,8 +15,13 @@ import com.squareup.moshi.Types
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.tasks.await
 
+data class ProgressKey(
+    val examId: String,
+    val questionNumber: Int,
+)
+
 data class CloudSnapshotBundle(
-    val progressByQuestion: Map<Int, FirestoreQuestionProgress>,
+    val progressByKey: Map<ProgressKey, FirestoreQuestionProgress>,
     val sessionsById: Map<String, FirestoreTestSession>,
     val reportsById: Map<String, FirestoreTranslationReport>,
 )
@@ -65,7 +70,12 @@ class CloudSyncRepository(
             val progressMap = progressSnap.toObjects(
                 FirestoreQuestionProgress::class.java,
                 DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
-            ).associateBy { it.questionNumber.toInt() }
+            ).associateBy {
+                ProgressKey(
+                    examId = it.effectiveExamId(),
+                    questionNumber = it.questionNumber.toInt(),
+                )
+            }
 
             val sessionsMap = sessionsSnap.toObjects(
                 FirestoreTestSession::class.java,
@@ -79,7 +89,7 @@ class CloudSyncRepository(
 
             Result.success(
                 CloudSnapshotBundle(
-                    progressByQuestion = progressMap,
+                    progressByKey = progressMap,
                     sessionsById = sessionsMap,
                     reportsById = reportsMap,
                 )
@@ -96,7 +106,8 @@ class CloudSyncRepository(
         expectedUid: String,
         entity: QuestionProgressEntity,
     ): Result<Unit> {
-        val docId = "q_${entity.questionNumber}"
+        val cleanExamId = entity.examId.ifBlank { "ace" }
+        val docId = progressDocId(cleanExamId, entity.questionNumber)
         val path = "users/$expectedUid/question_progress/$docId"
         return try {
             val uid = requireSignedInUserId()
@@ -111,6 +122,8 @@ class CloudSyncRepository(
             }
 
             val model = FirestoreQuestionProgress(
+                id = docId,
+                examId = cleanExamId,
                 questionNumber = entity.questionNumber.toLong(),
                 everFailed = entity.everFailed,
                 currentStatus = entity.currentStatus,
@@ -143,7 +156,7 @@ class CloudSyncRepository(
             check(uid == expectedUid) { "Signed-in user changed; aborting write." }
 
             val questionNums = intListAdapter.fromJson(entity.questionNumbersJson).orEmpty()
-            if (questionNums.isEmpty() || questionNums.size > 500) {
+            if (questionNums.isEmpty() || questionNums.size > 1500) {
                 return Result.success(Unit)
             }
             val answers = answersMapAdapter.fromJson(entity.answersJson).orEmpty()
@@ -155,13 +168,13 @@ class CloudSyncRepository(
             if (existing.exists()) {
                 val remoteCompleted = existing.getBoolean("completed") ?: false
                 val remoteUpdatedAt = existing.getLong("clientUpdatedAt") ?: 0L
-                // Terminal state lock: once completed == true on remote, do not issue update
                 if (remoteCompleted || remoteUpdatedAt > entity.updatedAt) {
                     return Result.success(Unit)
                 }
             }
 
             val model = FirestoreTestSession(
+                examId = entity.examId.ifBlank { "ace" },
                 mode = entity.mode,
                 poolType = entity.poolType,
                 selectionType = entity.selectionType,
@@ -200,6 +213,7 @@ class CloudSyncRepository(
                 .collection("translation_reports").document(entity.reportId)
             val existing = docRef.get().await()
             val model = FirestoreTranslationReport(
+                examId = entity.examId.ifBlank { "ace" },
                 questionNumber = entity.questionNumber.toLong(),
                 affectedPart = entity.affectedPart,
                 userNote = entity.userNote,
@@ -258,4 +272,11 @@ class CloudSyncRepository(
     fun decodeIntList(json: String): List<Int> = intListAdapter.fromJson(json).orEmpty()
     fun encodeAnswersMap(map: Map<String, String>): String = answersMapAdapter.toJson(map)
     fun decodeAnswersMap(json: String): Map<String, String> = answersMapAdapter.fromJson(json).orEmpty()
+
+    companion object {
+        fun progressDocId(examId: String, questionNumber: Int): String {
+            val clean = examId.ifBlank { "ace" }
+            return if (clean == "ace") "q_$questionNumber" else "${clean}__q_$questionNumber"
+        }
+    }
 }

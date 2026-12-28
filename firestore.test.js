@@ -373,3 +373,119 @@ test("TranslationReport: create, edit note while OPEN, mark REVIEWED terminal lo
   // Alice can delete her own report
   await assertSucceeds(reportRef.delete());
 });
+
+test("Multi-exam: optional examId allowed on create, immutable on update, and invalid format rejected", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const created = new Date(Date.now() - 10000);
+
+  const pcaProgressRef = aliceDb
+    .collection("users")
+    .doc(ALICE_UID)
+    .collection("question_progress")
+    .doc("pca__q_12");
+
+  await assertSucceeds(
+    pcaProgressRef.set({
+      examId: "pca",
+      questionNumber: 12,
+      everFailed: false,
+      currentStatus: "CORRECT",
+      manualOverride: "NONE",
+      attempts: 1,
+      correctCount: 1,
+      clientUpdatedAt: 1700000000000,
+      createdAt: created,
+      updatedAt: created,
+    })
+  );
+
+  // Valid update without touching examId succeeds
+  await assertSucceeds(
+    pcaProgressRef.update({
+      everFailed: true,
+      currentStatus: "FAILED",
+      manualOverride: "FORCED_FAILED",
+      clientUpdatedAt: 1700000002000,
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Tampering with examId on update must fail
+  await assertFails(
+    pcaProgressRef.update({
+      examId: "ace",
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+
+  // Invalid examId characters fail on create
+  await assertFails(
+    aliceDb
+      .collection("users")
+      .doc(ALICE_UID)
+      .collection("active_sessions")
+      .doc("sess_bad_exam")
+      .set({
+        examId: "pca/invalid",
+        mode: "PRACTICE",
+        poolType: "ALL",
+        selectionType: "RANDOM",
+        questionNumbers: [1, 2],
+        currentIndex: 0,
+        answersMap: {},
+        revealedNumbers: [],
+        displayLanguage: "EN",
+        completed: false,
+        clientUpdatedAt: 1700000000000,
+        createdAt: created,
+        updatedAt: created,
+      })
+  );
+
+  // Valid multi-exam session & translation report succeed
+  await assertSucceeds(
+    aliceDb
+      .collection("users")
+      .doc(ALICE_UID)
+      .collection("active_sessions")
+      .doc("sess_pca_001")
+      .set({
+        examId: "pca",
+        mode: "EXAM",
+        poolType: "ALL",
+        selectionType: "ALL_QUESTIONS",
+        questionNumbers: [12, 13],
+        currentIndex: 0,
+        answersMap: {},
+        revealedNumbers: [],
+        displayLanguage: "EN",
+        completed: false,
+        clientUpdatedAt: 1700000000000,
+        createdAt: created,
+        updatedAt: created,
+      })
+  );
+
+  await assertSucceeds(
+    aliceDb
+      .collection("users")
+      .doc(ALICE_UID)
+      .collection("translation_reports")
+      .doc("tr_pca_12_xyz")
+      .set({
+        examId: "pca",
+        questionNumber: 12,
+        affectedPart: "QUESTION",
+        userNote: "Nota de traduccion PCA",
+        questionTextEn: "PCA Question",
+        questionTextEs: "Pregunta PCA",
+        optionsSnapshotEn: "A: One",
+        optionsSnapshotEs: "A: Uno",
+        status: "OPEN",
+        clientUpdatedAt: 1700000000000,
+        createdAt: created,
+        updatedAt: created,
+      })
+  );
+});
+

@@ -60,8 +60,10 @@ import androidx.compose.ui.unit.dp
 import com.example.model.AffectedTranslationPart
 import com.example.model.DisplayLanguage
 import com.example.model.ManualOverride
+import com.example.model.QuestionComment
 import com.example.model.QuestionEvaluation
 import com.example.model.QuestionItem
+import com.example.ui.components.CommunityCommentsSection
 import com.example.ui.components.CommunityVotesCard
 import com.example.ui.components.LanguageTogglePill
 import com.example.ui.components.ManualOverrideButtonsRow
@@ -171,6 +173,7 @@ fun TestSummaryScreen(
                             LanguageTogglePill(
                                 selectedLanguage = session.displayLanguage,
                                 onSelect = onSelectLanguage,
+                                hasSpanishTranslation = uiState.hasSpanishTranslation,
                                 testTagPrefix = "summary_lang",
                             )
                             Spacer(Modifier.width(8.dp))
@@ -269,6 +272,8 @@ fun TestSummaryScreen(
                                 effectiveCorrect = effectiveCorrect,
                                 manualOverride = override,
                                 displayLanguage = session.displayLanguage,
+                                hasSpanishTranslation = uiState.hasSpanishTranslation,
+                                comments = uiState.commentsByQuestion[question.number].orEmpty(),
                                 expanded = isExpanded,
                                 onToggleExpand = {
                                     expandedQuestions[question.number] = !isExpanded
@@ -305,6 +310,8 @@ private fun SummaryQuestionCard(
     effectiveCorrect: Boolean,
     manualOverride: ManualOverride,
     displayLanguage: DisplayLanguage,
+    hasSpanishTranslation: Boolean,
+    comments: List<QuestionComment>,
     expanded: Boolean,
     onToggleExpand: () -> Unit,
     onMarkFailed: () -> Unit,
@@ -436,20 +443,28 @@ private fun SummaryQuestionCard(
                         testTagPrefix = "summary_${question.number}",
                     )
 
-                    OutlinedButton(
-                        onClick = onReportTranslation,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 48.dp)
-                            .testTag("summary_report_translation_${question.number}"),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.Flag,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp),
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text("Reportar error de traducción")
+                    CommunityCommentsSection(
+                        questionNumber = question.number,
+                        comments = comments,
+                        testTagPrefix = "summary_comments",
+                    )
+
+                    if (hasSpanishTranslation) {
+                        OutlinedButton(
+                            onClick = onReportTranslation,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("summary_report_translation_${question.number}"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Flag,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text("Reportar error de traducción")
+                        }
                     }
                 }
             }

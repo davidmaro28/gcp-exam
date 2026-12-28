@@ -14,10 +14,13 @@ import {
   mergeReportsMaps,
   mergeSessionsMaps,
   normalizeSelection,
+  parseCommentsJson,
   PART_LABELS_ES,
   POOL_LABELS_ES,
   PoolType,
+  progressStorageKey,
   QuestionOutcomeStatus,
+  sanitizeExamId,
   SelectionType,
   selectionToSet,
   TEST_MODE_META,
@@ -39,34 +42,89 @@ import {
   subscribeAuthState,
 } from './firebase-sync.js';
 
+const DEFAULT_EXAM_ID = 'ace';
+
 const STORAGE_KEYS = {
   PROGRESS: 'ace_exam_progress_v1',
   SESSIONS: 'ace_exam_sessions_v1',
   REPORTS: 'ace_exam_reports_v1',
+  SELECTED_EXAM: 'exam_prep_selected_exam_v1',
+  CUSTOM_EXAMS: 'exam_prep_custom_exams_v1',
+  COMMENT_OVERRIDES: 'exam_prep_comment_overrides_v1',
   THEME: 'ace_exam_theme_v1',
 };
+
+const IDB_NAME = 'exam_prep_files_db';
+const IDB_STORE = 'files';
 
 const appEl = document.getElementById('app');
 const modalRoot = document.getElementById('modal-root');
 const toastRoot = document.getElementById('toast-root');
 
+function migrateProgressStorage(raw) {
+  const out = {};
+  for (const [k, v] of Object.entries(raw || {})) {
+    if (!v || typeof v !== 'object') continue;
+    const examId = String(v.examId || (k.includes('::') ? k.split('::')[0] : DEFAULT_EXAM_ID)).trim() || DEFAULT_EXAM_ID;
+    const qNum = Number(v.questionNumber || (k.includes('::') ? k.split('::')[1] : k));
+    if (!Number.isFinite(qNum)) continue;
+    out[progressStorageKey(examId, qNum)] = {
+      ...v,
+      examId,
+      questionNumber: qNum,
+    };
+  }
+  return out;
+}
+
+function migrateSessionsStorage(raw) {
+  const out = {};
+  for (const [id, s] of Object.entries(raw || {})) {
+    if (!s || typeof s !== 'object') continue;
+    out[id] = {
+      ...s,
+      examId: String(s.examId || DEFAULT_EXAM_ID).trim() || DEFAULT_EXAM_ID,
+    };
+  }
+  return out;
+}
+
+function migrateReportsStorage(raw) {
+  const out = {};
+  for (const [id, r] of Object.entries(raw || {})) {
+    if (!r || typeof r !== 'object') continue;
+    out[id] = {
+      ...r,
+      examId: String(r.examId || DEFAULT_EXAM_ID).trim() || DEFAULT_EXAM_ID,
+    };
+  }
+  return out;
+}
+
 const state = {
   isLoading: true,
   loadError: null,
-  bank: null,
 
-  // Local + synced store
-  progressByQuestion: loadJsonStorage(STORAGE_KEYS.PROGRESS, {}),
-  sessionsById: loadJsonStorage(STORAGE_KEYS.SESSIONS, {}),
-  reportsById: loadJsonStorage(STORAGE_KEYS.REPORTS, {}),
+  bundledCatalog: [],
+  customExams: loadJsonStorage(STORAGE_KEYS.CUSTOM_EXAMS, []),
+  commentOverrides: loadJsonStorage(STORAGE_KEYS.COMMENT_OVERRIDES, {}),
+  selectedExamId: localStorage.getItem(STORAGE_KEYS.SELECTED_EXAM) || null,
+  bank: null,
+  commentsByQuestion: new Map(),
+  hasImportedCommentsOverride: false,
+
+  // Local + synced store (progressByQuestion keyed by "<examId>::<questionNumber>")
+  progressByQuestion: migrateProgressStorage(loadJsonStorage(STORAGE_KEYS.PROGRESS, {})),
+  sessionsById: migrateSessionsStorage(loadJsonStorage(STORAGE_KEYS.SESSIONS, {})),
+  reportsById: migrateReportsStorage(loadJsonStorage(STORAGE_KEYS.REPORTS, {})),
 
   // Auth & Sync
   currentUser: null,
   syncStatus: { kind: 'idle', summary: '', timestamp: 0, error: '' },
   unsubscribeCloud: null,
 
-  // Navigation & Screen State
-  route: 'home', // 'home' | 'config' | 'test' | 'summary' | 'translations'
+  // Navigation & Screen State ('exams' | 'home' | 'config' | 'test' | 'summary' | 'translations')
+  route: 'exams',
   activeSessionId: null,
 
   // Config Screen State
@@ -82,6 +140,14 @@ const state = {
     error: null,
   },
 
+  // On-demand community comments UI state (always collapsed by default)
+  commentsUi: {
+    expanded: {}, // key: `${scope}_${qNum}` -> boolean
+    sort: {}, // key -> 'TOP' | 'ORIGINAL'
+    onlyWithChoice: {}, // key -> boolean
+    limit: {}, // key -> number
+  },
+
   // Summary Screen State
   summaryFilter: 'ALL', // 'ALL' | 'FAILED' | 'CORRECT' | 'MANUAL'
   expandedSummaryQuestions: {},
@@ -89,7 +155,7 @@ const state = {
   // Registry Screen State
   registryFilter: 'ALL', // 'ALL' | 'OPEN' | 'REVIEWED'
 
-  // Active Modal ('sync' | 'excluded' | 'grid' | 'finish' | 'report' | null)
+  // Active Modal ('sync' | 'excluded' | 'grid' | 'finish' | 'report' | 'import_exam' | 'delete_exam' | null)
   modal: null,
   modalPayload: null,
   authLoading: false,
@@ -123,11 +189,84 @@ const ICONS = {
   lock: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>`,
   sync: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>`,
   download: `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></svg>`,
+  upload: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" x2="12" y1="3" y2="15"/></svg>`,
   edit: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>`,
   trash: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>`,
   home: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m3 9 9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></svg>`,
   sunMoon: `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>`,
+  forum: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>`,
+  thumbUp: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 10v12"/><path d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2a3.13 3.13 0 0 1 3 3.88Z"/></svg>`,
+  chevronDown: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>`,
+  chevronUp: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m18 15-6-6-6 6"/></svg>`,
+  school: `<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 10v6M2 10l10-5 10 5-10 5z"/><path d="M6 12v5c3 3 9 3 12 0v-5"/></svg>`,
+  plus: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="M12 5v14"/></svg>`,
 };
+
+// --- IndexedDB Helpers for Custom Exams & Large comments.txt Files ---
+
+function openFilesDb() {
+  return new Promise((resolve, reject) => {
+    if (typeof indexedDB === 'undefined') {
+      reject(new Error('IndexedDB no disponible'));
+      return;
+    }
+    const req = indexedDB.open(IDB_NAME, 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(IDB_STORE)) {
+        db.createObjectStore(IDB_STORE);
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error || new Error('No se pudo abrir IndexedDB'));
+  });
+}
+
+async function idbGet(key) {
+  try {
+    const db = await openFilesDb();
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, 'readonly');
+      const store = tx.objectStore(IDB_STORE);
+      const req = store.get(key);
+      req.onsuccess = () => resolve(req.result ?? null);
+      req.onerror = () => reject(req.error);
+    });
+  } catch {
+    return null;
+  }
+}
+
+async function idbSet(key, value) {
+  const db = await openFilesDb();
+  return await new Promise((resolve, reject) => {
+    const tx = db.transaction(IDB_STORE, 'readwrite');
+    const store = tx.objectStore(IDB_STORE);
+    store.put(value, key);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error || new Error('Error guardando archivo en el navegador'));
+  });
+}
+
+async function idbDelete(key) {
+  try {
+    const db = await openFilesDb();
+    return await new Promise((resolve) => {
+      const tx = db.transaction(IDB_STORE, 'readwrite');
+      tx.objectStore(IDB_STORE).delete(key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+  } catch {
+    // ignore
+  }
+}
+
+function fileKey(examId, kind) {
+  return `${examId}::${kind}`;
+}
+
+// --- Storage & Utility Helpers ---
 
 function loadJsonStorage(key, fallback) {
   try {
@@ -143,6 +282,11 @@ function saveStorage() {
     localStorage.setItem(STORAGE_KEYS.PROGRESS, JSON.stringify(state.progressByQuestion));
     localStorage.setItem(STORAGE_KEYS.SESSIONS, JSON.stringify(state.sessionsById));
     localStorage.setItem(STORAGE_KEYS.REPORTS, JSON.stringify(state.reportsById));
+    localStorage.setItem(STORAGE_KEYS.CUSTOM_EXAMS, JSON.stringify(state.customExams));
+    localStorage.setItem(STORAGE_KEYS.COMMENT_OVERRIDES, JSON.stringify(state.commentOverrides));
+    if (state.selectedExamId) {
+      localStorage.setItem(STORAGE_KEYS.SELECTED_EXAM, state.selectedExamId);
+    }
   } catch (err) {
     console.warn('localStorage write failed:', err);
   }
@@ -192,27 +336,43 @@ function generateId(prefix, len) {
   return `${prefix}_${hex}`;
 }
 
-function getLatestActiveSession() {
-  const incomplete = Object.values(state.sessionsById).filter((s) => !s.completed);
+function getAllExams() {
+  return [...state.bundledCatalog, ...state.customExams];
+}
+
+function getActiveExamEntry() {
+  if (!state.selectedExamId) return null;
+  return getAllExams().find((e) => e.id === state.selectedExamId) || null;
+}
+
+function getExamProgressRecord(examId, questionNumber) {
+  return state.progressByQuestion[progressStorageKey(examId, questionNumber)] || null;
+}
+
+function getLatestActiveSession(examId = state.selectedExamId) {
+  const targetExam = examId || DEFAULT_EXAM_ID;
+  const incomplete = Object.values(state.sessionsById).filter(
+    (s) => !s.completed && (s.examId || DEFAULT_EXAM_ID) === targetExam
+  );
   incomplete.sort((a, b) => Number(b.clientUpdatedAt || 0) - Number(a.clientUpdatedAt || 0));
   return incomplete[0] || null;
 }
 
-function getComputedMetrics() {
+function getComputedMetrics(examId = state.selectedExamId || DEFAULT_EXAM_ID) {
   const eligible = state.bank?.eligibleQuestions || [];
   let failedCount = 0;
   let masteredCount = 0;
   let unansweredCount = 0;
 
   for (const q of eligible) {
-    const p = state.progressByQuestion[String(q.number)] || null;
+    const p = getExamProgressRecord(examId, q.number);
     if (isInFailedPool(p)) failedCount++;
     if (effectiveStatus(p) === QuestionOutcomeStatus.CORRECT) masteredCount++;
     if (isUnanswered(p)) unansweredCount++;
   }
 
   const openReportsCount = Object.values(state.reportsById).filter(
-    (r) => r.status !== TranslationReportStatus.REVIEWED
+    (r) => (r.examId || DEFAULT_EXAM_ID) === examId && r.status !== TranslationReportStatus.REVIEWED
   ).length;
 
   return {
@@ -222,6 +382,230 @@ function getComputedMetrics() {
     unansweredCount,
     openReportsCount,
   };
+}
+
+function getExamHubStats(examId) {
+  const recs = Object.values(state.progressByQuestion).filter(
+    (r) => (r.examId || DEFAULT_EXAM_ID) === examId
+  );
+  let mastered = 0;
+  let failed = 0;
+  let attempted = 0;
+  for (const p of recs) {
+    if (effectiveStatus(p) === QuestionOutcomeStatus.CORRECT) mastered++;
+    if (isInFailedPool(p)) failed++;
+    if (!isUnanswered(p)) attempted++;
+  }
+  const activeSession = getLatestActiveSession(examId);
+  return { mastered, failed, attempted, activeSession };
+}
+
+// --- Exam & Comments Loading ---
+
+async function loadExamById(examId) {
+  const entry = getAllExams().find((e) => e.id === examId);
+  if (!entry) {
+    throw new Error(`No se encontró el examen '${examId}'.`);
+  }
+
+  let rawEn = null;
+  let rawEs = [];
+  let commentsMap = new Map();
+  let hasOverride = false;
+
+  if (entry.isCustom) {
+    const qText = await idbGet(fileKey(entry.id, 'questions'));
+    if (!qText) throw new Error(`No se encontraron las preguntas guardadas para '${entry.title}'.`);
+    rawEn = JSON.parse(qText);
+    const esText = await idbGet(fileKey(entry.id, 'questions_es'));
+    if (esText) {
+      rawEs = JSON.parse(esText);
+    }
+  } else {
+    const resEn = await fetch(entry.questionsPath);
+    if (!resEn.ok) throw new Error(`No se pudo descargar ${entry.questionsPath}`);
+    rawEn = await resEn.json();
+
+    if (entry.questionsEsPath) {
+      try {
+        const resEs = await fetch(entry.questionsEsPath);
+        if (resEs.ok) {
+          rawEs = await resEs.json();
+        }
+      } catch {
+        rawEs = [];
+      }
+    }
+  }
+
+  const overrideCommentsText = await idbGet(fileKey(entry.id, 'comments'));
+  if (overrideCommentsText) {
+    commentsMap = parseCommentsJson(overrideCommentsText);
+    hasOverride = true;
+  } else if (entry.commentsPath) {
+    try {
+      const resC = await fetch(entry.commentsPath);
+      if (resC.ok) {
+        const cText = await resC.text();
+        commentsMap = parseCommentsJson(cText);
+      }
+    } catch {
+      commentsMap = new Map();
+    }
+  }
+
+  state.selectedExamId = entry.id;
+  state.bank = buildQuestionBank(rawEn, rawEs, entry.id);
+  state.commentsByQuestion = commentsMap;
+  state.hasImportedCommentsOverride = hasOverride;
+  saveStorage();
+}
+
+async function selectAndOpenExam(examId) {
+  state.isLoading = true;
+  state.loadError = null;
+  render();
+  try {
+    await loadExamById(examId);
+    state.isLoading = false;
+    state.route = 'home';
+  } catch (err) {
+    state.isLoading = false;
+    state.loadError = err?.message || 'Error al cargar el examen seleccionado.';
+  }
+  render({ scrollTop: true });
+}
+
+async function handleImportCommentsFile(examId, file) {
+  if (!file) return;
+  try {
+    const text = await file.text();
+    const parsed = parseCommentsJson(text);
+    if (parsed.size === 0) {
+      throw new Error('El archivo no contiene comentarios válidos.');
+    }
+    await idbSet(fileKey(examId, 'comments'), text);
+    state.commentOverrides[examId] = true;
+    const custom = state.customExams.find((c) => c.id === examId);
+    if (custom) {
+      custom.hasCommentsFile = true;
+    }
+    saveStorage();
+
+    if (state.selectedExamId === examId) {
+      state.commentsByQuestion = parsed;
+      state.hasImportedCommentsOverride = true;
+    }
+    showToast(`Comentarios cargados: ${parsed.size} preguntas con hilos.`);
+    render();
+  } catch (err) {
+    showToast(`Error en comments.txt: ${err?.message || 'formato JSON inválido'}`);
+  }
+}
+
+async function handleImportCustomExamSubmit() {
+  const payload = state.modalPayload || {};
+  const titleEl = document.getElementById('import-exam-title');
+  const codeEl = document.getElementById('import-exam-code');
+  const providerEl = document.getElementById('import-exam-provider');
+  const descEl = document.getElementById('import-exam-desc');
+
+  const title = (titleEl?.value || payload.title || '').trim();
+  const shortCodeRaw = (codeEl?.value || payload.shortCode || '').trim().toUpperCase().slice(0, 8);
+  const provider = (providerEl?.value || payload.provider || 'Personalizado').trim() || 'Personalizado';
+  const description = (descEl?.value || payload.description || '').trim();
+
+  if (!title) {
+    showToast('Escribe un nombre para el examen.');
+    return;
+  }
+  if (!payload.questionsText) {
+    showToast('Selecciona el archivo questions.json.');
+    return;
+  }
+
+  try {
+    const rawEn = JSON.parse(payload.questionsText);
+    if (!Array.isArray(rawEn) || rawEn.length === 0) {
+      throw new Error('El archivo questions.json debe ser un array de preguntas no vacío.');
+    }
+    let rawEs = [];
+    if (payload.questionsEsText) {
+      rawEs = JSON.parse(payload.questionsEsText);
+      if (!Array.isArray(rawEs)) {
+        throw new Error('El archivo questions_es.json debe ser un array JSON.');
+      }
+    }
+    if (payload.commentsText) {
+      parseCommentsJson(payload.commentsText);
+    }
+
+    const shortCode = shortCodeRaw || title.slice(0, 4).toUpperCase();
+    const baseId = sanitizeExamId(shortCode || title);
+    const existingIds = new Set(getAllExams().map((e) => e.id));
+    let candidateId = baseId;
+    let suffix = 2;
+    while (existingIds.has(candidateId)) {
+      candidateId = `${baseId.slice(0, 34)}_${suffix}`;
+      suffix++;
+    }
+
+    const summary = buildQuestionBank(rawEn, rawEs, candidateId);
+    if (summary.eligibleQuestions.length === 0) {
+      throw new Error('No hay preguntas válidas en el archivo seleccionado.');
+    }
+
+    await idbSet(fileKey(candidateId, 'questions'), payload.questionsText);
+    if (payload.questionsEsText) {
+      await idbSet(fileKey(candidateId, 'questions_es'), payload.questionsEsText);
+    }
+    if (payload.commentsText) {
+      await idbSet(fileKey(candidateId, 'comments'), payload.commentsText);
+      state.commentOverrides[candidateId] = true;
+    }
+
+    const newEntry = {
+      id: candidateId,
+      shortCode,
+      title,
+      provider,
+      description: description || `Banco importado con ${summary.eligibleQuestions.length} preguntas válidas.`,
+      primaryLanguage: 'EN',
+      secondaryLanguage: summary.hasSpanishTranslation ? 'ES' : null,
+      questionsPath: '',
+      questionsEsPath: summary.hasSpanishTranslation ? 'idb://questions_es' : null,
+      commentsPath: payload.commentsText ? 'idb://comments' : null,
+      isCustom: true,
+      hasCommentsFile: Boolean(payload.commentsText),
+    };
+
+    state.customExams.push(newEntry);
+    saveStorage();
+    state.modal = null;
+    state.modalPayload = null;
+    await selectAndOpenExam(candidateId);
+    showToast(`Examen '${title}' importado y seleccionado.`);
+  } catch (err) {
+    showToast(err?.message || 'No se pudo importar el examen.');
+  }
+}
+
+async function deleteCustomExam(examId) {
+  state.customExams = state.customExams.filter((e) => e.id !== examId);
+  delete state.commentOverrides[examId];
+  await idbDelete(fileKey(examId, 'questions'));
+  await idbDelete(fileKey(examId, 'questions_es'));
+  await idbDelete(fileKey(examId, 'comments'));
+
+  if (state.selectedExamId === examId) {
+    state.selectedExamId = DEFAULT_EXAM_ID;
+    await loadExamById(DEFAULT_EXAM_ID);
+  }
+  saveStorage();
+  state.modal = null;
+  state.modalPayload = null;
+  showToast('Examen personalizado eliminado.');
+  render();
 }
 
 // --- Sync Logic ---
@@ -354,6 +738,7 @@ function shuffleArray(arr) {
 
 function createAndStartTest() {
   if (!state.bank) return;
+  const examId = state.selectedExamId || state.bank.examId || DEFAULT_EXAM_ID;
   const { selectedPool, selectedStrategy, selectedMode, useCustomCount, customCountText, presetCount, shuffleAllQuestions } = state.config;
   const eligible = state.bank.eligibleQuestions;
 
@@ -361,9 +746,9 @@ function createAndStartTest() {
   if (selectedPool === PoolType.ALL) {
     candidatePool = eligible;
   } else if (selectedPool === PoolType.FAILED_ONLY) {
-    candidatePool = eligible.filter((q) => isInFailedPool(state.progressByQuestion[String(q.number)]));
+    candidatePool = eligible.filter((q) => isInFailedPool(getExamProgressRecord(examId, q.number)));
   } else if (selectedPool === PoolType.UNANSWERED_ONLY) {
-    candidatePool = eligible.filter((q) => isUnanswered(state.progressByQuestion[String(q.number)]));
+    candidatePool = eligible.filter((q) => isUnanswered(getExamProgressRecord(examId, q.number)));
   }
 
   if (candidatePool.length === 0) {
@@ -388,18 +773,20 @@ function createAndStartTest() {
         : candidatePool;
 
   const now = Date.now();
-  // Close older incomplete sessions locally & remotely so mobile/PC always agree on the active session
+  // Close older incomplete sessions for THIS exam locally & remotely
   for (const sess of Object.values(state.sessionsById)) {
-    if (!sess.completed) {
+    if (!sess.completed && (sess.examId || DEFAULT_EXAM_ID) === examId) {
       const closed = { ...sess, completed: true, clientUpdatedAt: now };
       state.sessionsById[sess.sessionId] = closed;
       pushSessionInBackground(closed);
     }
   }
 
-  const sessionId = generateId('sess', 16);
+  const prefix = examId === DEFAULT_EXAM_ID ? 'sess' : `sess_${examId}`;
+  const sessionId = generateId(prefix, 16);
   const newSession = {
     sessionId,
+    examId,
     mode: selectedMode,
     poolType: selectedPool,
     selectionType: selectedStrategy,
@@ -414,6 +801,8 @@ function createAndStartTest() {
   };
 
   state.sessionsById[sessionId] = newSession;
+  // Reset comments collapsed state for new test
+  state.commentsUi.expanded = {};
   saveStorage();
   pushSessionInBackground(newSession);
 
@@ -510,10 +899,14 @@ function checkPracticeAnswer(questionNumber) {
   const question = state.bank?.questionsByNumber.get(questionNumber);
   if (!session || !question) return;
 
+  const examId = session.examId || state.selectedExamId || DEFAULT_EXAM_ID;
   const now = Date.now();
   const revealedSet = new Set(session.revealedNumbers || []);
   const alreadyRevealed = revealedSet.has(questionNumber);
   revealedSet.add(questionNumber);
+
+  // Ensure comments remain strictly collapsed when checking a question
+  state.commentsUi.expanded[`practice_${questionNumber}`] = false;
 
   const updatedSession = {
     ...session,
@@ -528,9 +921,10 @@ function checkPracticeAnswer(questionNumber) {
   if (!alreadyRevealed) {
     const selected = session.answersByQuestion[String(questionNumber)];
     const isCorrect = isSelectionCorrect(question, selected);
-    const existing = state.progressByQuestion[String(questionNumber)] || null;
-    const updatedProgress = computeAutomaticOutcomeRecord(questionNumber, existing, isCorrect, now);
-    state.progressByQuestion[String(questionNumber)] = updatedProgress;
+    const key = progressStorageKey(examId, questionNumber);
+    const existing = state.progressByQuestion[key] || null;
+    const updatedProgress = computeAutomaticOutcomeRecord(questionNumber, existing, isCorrect, now, examId);
+    state.progressByQuestion[key] = updatedProgress;
     pushProgressInBackground(updatedProgress);
   }
 
@@ -542,10 +936,11 @@ function completeCurrentSession() {
   const session = state.sessionsById[state.activeSessionId];
   if (!session || session.completed) return;
 
+  const examId = session.examId || state.selectedExamId || DEFAULT_EXAM_ID;
   const now = Date.now();
   const revealedSet = new Set(session.revealedNumbers || []);
 
-  if (state.bank) {
+  if (state.bank && state.bank.examId === examId) {
     for (const qNum of session.questionNumbers) {
       if (revealedSet.has(qNum)) continue;
       const question = state.bank.questionsByNumber.get(qNum);
@@ -553,9 +948,10 @@ function completeCurrentSession() {
       const selected = session.answersByQuestion[String(qNum)];
       if (!selected) continue;
       const isCorrect = isSelectionCorrect(question, selected);
-      const existing = state.progressByQuestion[String(qNum)] || null;
-      const updatedProgress = computeAutomaticOutcomeRecord(qNum, existing, isCorrect, now);
-      state.progressByQuestion[String(qNum)] = updatedProgress;
+      const key = progressStorageKey(examId, qNum);
+      const existing = state.progressByQuestion[key] || null;
+      const updatedProgress = computeAutomaticOutcomeRecord(qNum, existing, isCorrect, now, examId);
+      state.progressByQuestion[key] = updatedProgress;
       pushProgressInBackground(updatedProgress);
     }
   }
@@ -571,16 +967,20 @@ function completeCurrentSession() {
 
   state.summaryFilter = 'ALL';
   state.expandedSummaryQuestions = {};
+  state.commentsUi.expanded = {};
   state.route = 'summary';
   state.modal = null;
   render({ scrollTop: true });
 }
 
 function applyManualOverride(questionNumber, override) {
+  const session = state.sessionsById[state.activeSessionId];
+  const examId = session?.examId || state.selectedExamId || DEFAULT_EXAM_ID;
   const now = Date.now();
-  const existing = state.progressByQuestion[String(questionNumber)] || null;
-  const updated = computeManualOverrideRecord(questionNumber, existing, override, now);
-  state.progressByQuestion[String(questionNumber)] = updated;
+  const key = progressStorageKey(examId, questionNumber);
+  const existing = state.progressByQuestion[key] || null;
+  const updated = computeManualOverrideRecord(questionNumber, existing, override, now, examId);
+  state.progressByQuestion[key] = updated;
   saveStorage();
   pushProgressInBackground(updated);
 
@@ -594,6 +994,9 @@ function applyManualOverride(questionNumber, override) {
 
 function saveTranslationReport(question, affectedPart, userNote, editingReportId = null) {
   const now = Date.now();
+  const session = state.sessionsById[state.activeSessionId];
+  const examId = session?.examId || state.selectedExamId || DEFAULT_EXAM_ID;
+
   if (editingReportId) {
     const existing = state.reportsById[editingReportId];
     if (!existing || existing.status === TranslationReportStatus.REVIEWED) return;
@@ -608,11 +1011,13 @@ function saveTranslationReport(question, affectedPart, userNote, editingReportId
     pushReportInBackground(updated);
     showToast(`Reporte #${existing.questionNumber} actualizado.`);
   } else {
-    const reportId = generateId(`tr_${question.number}`, 10);
+    const prefix = examId === DEFAULT_EXAM_ID ? `tr_${question.number}` : `tr_${examId}_${question.number}`;
+    const reportId = generateId(prefix, 10);
     const optionsEn = question.choices.map((c) => `${c.key}: ${c.textEn}`).join('\n');
     const optionsEs = question.choices.map((c) => `${c.key}: ${c.textEs}`).join('\n');
     const entity = {
       reportId,
+      examId,
       questionNumber: question.number,
       affectedPart,
       userNote: userNote.trim().slice(0, 1000),
@@ -660,7 +1065,14 @@ function deleteReport(reportId) {
 
 // --- Rendering Helpers ---
 
-function renderLanguageToggle(selectedLanguage) {
+function renderLanguageToggle(selectedLanguage, hasSpanishTranslation = true) {
+  if (!hasSpanishTranslation) {
+    return `
+      <div class="lang-pill" aria-label="Idioma principal inglés">
+        <span class="lang-pill-btn active" style="cursor:default;display:inline-flex;align-items:center;">EN</span>
+      </div>
+    `;
+  }
   return `
     <div class="lang-pill" role="group" aria-label="Idioma de la pregunta">
       <button type="button" class="lang-pill-btn ${selectedLanguage === 'EN' ? 'active' : ''}" data-action="set-lang" data-lang="EN">EN</button>
@@ -712,7 +1124,7 @@ function renderCommunityVotesCard(question) {
         </span>
       </div>
       ${multiNoteHtml}
-      ${rowsHtml}
+      ${rowsHtml || '<span style="font-size:12.5px;color:var(--on-surface-variant);">Respuesta verificada del banco: ' + escapeHtml(question.primaryWinnerAnswer) + '</span>'}
     </div>
   `;
 }
@@ -734,11 +1146,217 @@ function renderOverrideButtons(questionNumber, currentOverride) {
   `;
 }
 
+// CRITICAL: Collapsed by default, rendered ONLY after answering/checking a question.
+function renderCommunityCommentsSection(questionNumber, scopePrefix) {
+  const key = `${scopePrefix}_${questionNumber}`;
+  const isExpanded = Boolean(state.commentsUi.expanded[key]);
+  const sortMode = state.commentsUi.sort[key] || 'TOP';
+  const onlyWithChoice = Boolean(state.commentsUi.onlyWithChoice[key]);
+  const visibleLimit = state.commentsUi.limit[key] || 15;
+
+  const comments = state.commentsByQuestion.get(questionNumber) || [];
+  const hasAnyChoice = comments.some((c) => c.selectedAnswers && c.selectedAnswers.length > 0);
+
+  let bodyHtml = '';
+  if (isExpanded) {
+    if (comments.length === 0) {
+      bodyHtml = `
+        <div class="notice-box surface">
+          <span>No hay comentarios cargados en <code>comments.txt</code> para la pregunta #${questionNumber}. Puedes cargar tu archivo <code>comments.txt</code> completo desde el panel del examen o en el Hub de exámenes.</span>
+        </div>
+      `;
+    } else {
+      const filtered = onlyWithChoice
+        ? comments.filter((c) => c.selectedAnswers && c.selectedAnswers.length > 0)
+        : comments;
+      const ordered =
+        sortMode === 'TOP'
+          ? [...filtered].sort((a, b) => Number(b.upvotesCount || 0) - Number(a.upvotesCount || 0))
+          : filtered;
+      const slice = ordered.slice(0, visibleLimit);
+
+      const controlsHtml = `
+        <div class="chip-row">
+          <button type="button" class="filter-chip ${sortMode === 'TOP' ? 'selected' : ''}" data-action="comments-sort" data-ckey="${escapeHtml(key)}" data-sort="TOP">Más votados</button>
+          <button type="button" class="filter-chip ${sortMode === 'ORIGINAL' ? 'selected' : ''}" data-action="comments-sort" data-ckey="${escapeHtml(key)}" data-sort="ORIGINAL">Orden original</button>
+          ${hasAnyChoice
+            ? `<button type="button" class="filter-chip ${onlyWithChoice ? 'selected' : ''}" data-action="comments-filter-choice" data-ckey="${escapeHtml(key)}">Con letra elegida</button>`
+            : ''}
+        </div>
+      `;
+
+      const cardsHtml =
+        slice.length === 0
+          ? `<p style="margin:0;font-size:13px;color:var(--on-surface-variant);">Ningún comentario coincide con el filtro actual.</p>`
+          : slice
+              .map(
+                (c) => `
+              <article class="comment-card ${c.isReply ? 'is-reply' : ''}">
+                <div class="comment-header">
+                  <div>
+                    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                      <span class="comment-author">${escapeHtml(c.author)}</span>
+                      ${c.isReply ? '<span class="tag-chip tag-neutral" style="padding:2px 6px;font-size:11px;">Respuesta</span>' : ''}
+                    </div>
+                    ${c.date ? `<div class="comment-date">${escapeHtml(c.date)}</div>` : ''}
+                  </div>
+                  <div class="comment-badges">
+                    ${c.selectedAnswers?.length
+                      ? `<span class="tag-chip tag-secondary mono-badge" style="padding:3px 7px;font-size:11px;">Eligió ${escapeHtml(c.selectedAnswers.join(''))}</span>`
+                      : ''}
+                    ${c.upvotesCount > 0
+                      ? `<span class="upvote-pill">${ICONS.thumbUp}<span>${c.upvotesCount}</span></span>`
+                      : ''}
+                  </div>
+                </div>
+                <p class="comment-body">${escapeHtml(c.text)}</p>
+              </article>
+            `
+              )
+              .join('');
+
+      const remaining = ordered.length - slice.length;
+      const moreBtnHtml =
+        remaining > 0
+          ? `<button type="button" class="btn btn-outlined btn-full" data-action="comments-more" data-ckey="${escapeHtml(key)}">Mostrar más comentarios (${remaining} restantes)</button>`
+          : '';
+
+      bodyHtml = `
+        ${controlsHtml}
+        <div class="comments-list">${cardsHtml}</div>
+        ${moreBtnHtml}
+      `;
+    }
+  }
+
+  return `
+    <div class="comments-section">
+      <button type="button" class="btn btn-outlined btn-full comments-toggle-btn" data-action="toggle-comments" data-ckey="${escapeHtml(key)}">
+        <span class="comments-toggle-left">
+          ${ICONS.forum}
+          <span>${isExpanded ? `Ocultar comentarios (${comments.length})` : `Ver comentarios (${comments.length})`}</span>
+        </span>
+        <span>${isExpanded ? ICONS.chevronUp : ICONS.chevronDown}</span>
+      </button>
+      ${bodyHtml}
+    </div>
+  `;
+}
+
 // --- Screen Renderers ---
 
+function renderExamsHubScreen() {
+  const exams = getAllExams();
+  const syncConnected = Boolean(state.currentUser);
+
+  const topBar = `
+    <header class="top-bar">
+      <div class="top-bar-inner">
+        <div class="top-bar-left">
+          <img src="./favicon.png" alt="Exam Prep" class="brand-icon" />
+          <div class="top-titles">
+            <h1 class="top-title">Exam Prep</h1>
+            <p class="top-subtitle">Exámenes disponibles</p>
+          </div>
+        </div>
+        <div class="top-actions">
+          <button type="button" class="icon-btn" title="Cambiar tema claro/oscuro" aria-label="Cambiar tema" data-action="toggle-theme">
+            ${ICONS.sunMoon}
+          </button>
+          <button type="button" class="icon-btn ${syncConnected ? 'sync-connected' : ''}" title="Sincronización Google" aria-label="Sincronización Google" data-action="open-sync">
+            ${syncConnected ? ICONS.cloudDone : ICONS.cloudOff}
+          </button>
+        </div>
+      </div>
+    </header>
+  `;
+
+  const cardsHtml = exams
+    .map((entry) => {
+      const isDefault = entry.id === state.selectedExamId;
+      const stats = getExamHubStats(entry.id);
+      const hasOverride = Boolean(state.commentOverrides[entry.id]);
+      const hasComments = Boolean(entry.commentsPath || entry.hasCommentsFile || hasOverride);
+      const hasEs = Boolean(entry.questionsEsPath || entry.secondaryLanguage);
+      const fileInputId = `hub-comments-file-${entry.id}`;
+
+      return `
+        <article class="exam-hub-card ${isDefault ? 'selected' : ''}">
+          <div class="exam-hub-card-head">
+            <div style="flex:1;min-width:0;">
+              <div class="badge-row" style="margin-bottom:6px;">
+                <span class="pill-solid-primary mono-badge">${escapeHtml(entry.shortCode || entry.id.toUpperCase())}</span>
+                <span class="tag-chip tag-neutral">${escapeHtml(entry.provider)}</span>
+                ${isDefault ? `<span class="tag-chip tag-secondary">${ICONS.check}<span>Predeterminado</span></span>` : ''}
+              </div>
+              <h2 class="exam-title">${escapeHtml(entry.title)}</h2>
+              ${entry.description ? `<p class="exam-desc">${escapeHtml(entry.description)}</p>` : ''}
+            </div>
+            ${entry.isCustom
+              ? `<button type="button" class="icon-btn color-error" title="Eliminar examen" aria-label="Eliminar examen" data-action="ask-delete-exam" data-exam-id="${escapeHtml(entry.id)}">${ICONS.trash}</button>`
+              : ''}
+          </div>
+
+          <div class="badge-row">
+            <span class="tag-chip tag-neutral">${hasEs ? 'Idiomas: EN / ES' : `Idioma: ${escapeHtml(entry.primaryLanguage || 'EN')}`}</span>
+            <span class="tag-chip ${hasOverride ? 'tag-secondary' : 'tag-neutral'}">
+              ${hasOverride ? 'comments.txt importado' : hasComments ? 'comments.txt incluido' : 'Sin comments.txt'}
+            </span>
+            ${stats.attempted > 0 || stats.failed > 0
+              ? `<span class="tag-chip tag-neutral mono-badge">${stats.mastered} OK · ${stats.failed} KO</span>`
+              : ''}
+            ${stats.activeSession
+              ? `<span class="tag-chip tag-tertiary">En curso (${stats.activeSession.currentIndex + 1}/${stats.activeSession.questionNumbers.length})</span>`
+              : ''}
+          </div>
+
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <label for="${escapeHtml(fileInputId)}" class="btn btn-outlined" style="cursor:pointer;">
+              ${ICONS.forum}
+              <span>comments.txt</span>
+            </label>
+            <input id="${escapeHtml(fileInputId)}" type="file" accept=".json,.txt,application/json,text/plain" class="sr-only-file" data-file-action="import-exam-comments" data-exam-id="${escapeHtml(entry.id)}" />
+            <button type="button" class="btn btn-primary" style="flex:1;" data-action="select-exam" data-exam-id="${escapeHtml(entry.id)}">
+              <span>${isDefault ? 'Continuar examen' : 'Abrir examen'}</span>
+              ${ICONS.arrowForward}
+            </button>
+          </div>
+        </article>
+      `;
+    })
+    .join('');
+
+  return {
+    ambient: true,
+    html: `
+      ${topBar}
+      <main class="main-content">
+        <div class="notice-box primary" style="align-items:center;">
+          <span class="color-primary" style="flex-shrink:0;">${ICONS.school}</span>
+          <div>
+            <strong style="display:block;font-size:14px;">Elige tu certificación o importa un banco nuevo</strong>
+            <span>El último examen abierto queda como predeterminado al volver a entrar, pero siempre puedes regresar aquí para cambiar de examen.</span>
+          </div>
+        </div>
+
+        <div style="display:flex;flex-direction:column;gap:14px;">
+          ${cardsHtml}
+        </div>
+
+        <button type="button" class="btn btn-primary btn-lg btn-full" data-action="open-import-exam">
+          ${ICONS.plus}
+          <span>Añadir examen (JSON)</span>
+        </button>
+      </main>
+    `,
+  };
+}
+
 function renderHomeScreen() {
-  const metrics = getComputedMetrics();
-  const active = getLatestActiveSession();
+  const activeExam = getActiveExamEntry();
+  const examId = activeExam?.id || state.selectedExamId || DEFAULT_EXAM_ID;
+  const metrics = getComputedMetrics(examId);
+  const active = getLatestActiveSession(examId);
   const bank = state.bank;
 
   let resumeHtml = '';
@@ -774,30 +1392,71 @@ function renderHomeScreen() {
   }
 
   const syncConnected = Boolean(state.currentUser);
+  const hasSpanish = bank?.hasSpanishTranslation !== false;
+  const topTitle = activeExam?.title || 'Exam Prep';
+  const topSubtitle = activeExam
+    ? `${activeExam.shortCode} · ${activeExam.provider}`
+    : 'Simulador de certificaciones';
+
   const topBar = `
     <header class="top-bar">
       <div class="top-bar-inner">
         <div class="top-bar-left">
-          <img src="./favicon.png" alt="ACE Exam" class="brand-icon" />
+          <button type="button" class="icon-btn" title="Inicio / Cambiar examen" aria-label="Inicio y lista de exámenes" data-action="go-exams">
+            ${ICONS.apps}
+          </button>
           <div class="top-titles">
-            <h1 class="top-title">ACE Exam</h1>
-            <p class="top-subtitle">Google Associate Cloud Engineer</p>
+            <h1 class="top-title">${escapeHtml(topTitle)}</h1>
+            <p class="top-subtitle">${escapeHtml(topSubtitle)}</p>
           </div>
         </div>
         <div class="top-actions">
           <button type="button" class="icon-btn" title="Cambiar tema claro/oscuro" aria-label="Cambiar tema" data-action="toggle-theme">
             ${ICONS.sunMoon}
           </button>
-          <button type="button" class="icon-btn" title="Registro de traducciones" aria-label="Registro de traducciones" data-action="open-translations">
-            ${ICONS.translate}
-            ${metrics.openReportsCount > 0 ? `<span class="icon-badge">${metrics.openReportsCount}</span>` : ''}
-          </button>
+          ${hasSpanish
+            ? `
+              <button type="button" class="icon-btn" title="Registro de traducciones" aria-label="Registro de traducciones" data-action="open-translations">
+                ${ICONS.translate}
+                ${metrics.openReportsCount > 0 ? `<span class="icon-badge">${metrics.openReportsCount}</span>` : ''}
+              </button>
+            `
+            : ''}
           <button type="button" class="icon-btn ${syncConnected ? 'sync-connected' : ''}" title="Sincronización Google" aria-label="Sincronización Google" data-action="open-sync">
             ${syncConnected ? ICONS.cloudDone : ICONS.cloudOff}
           </button>
         </div>
       </div>
     </header>
+  `;
+
+  const commentsLoadedCount = state.commentsByQuestion.size;
+  const commentsSourceLabel = state.hasImportedCommentsOverride ? 'archivo importado' : 'archivo incluido';
+  const commentsCardHtml = `
+    <section class="card card-md" style="background:color-mix(in srgb, var(--surface-variant) 42%, var(--surface));">
+      <div style="display:flex;align-items:flex-start;gap:10px;">
+        <span class="color-primary" style="flex-shrink:0;margin-top:2px;">${ICONS.forum}</span>
+        <div style="flex:1;">
+          <div style="font-size:14px;font-weight:600;">Comentarios de comunidad (comments.txt)</div>
+          <div style="font-size:12.5px;color:var(--on-surface-variant);">
+            ${commentsLoadedCount > 0
+              ? `${commentsLoadedCount} pregunta(s) con comentarios cargados (${commentsSourceLabel}). Se muestran bajo demanda tras responder.`
+              : 'Sin archivo comments.txt cargado todavía para este examen.'}
+          </div>
+        </div>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <label for="home-comments-upload" class="btn btn-outlined" style="flex:1;cursor:pointer;">
+          ${ICONS.upload}
+          <span>Cargar comments.txt</span>
+        </label>
+        <input id="home-comments-upload" type="file" accept=".json,.txt,application/json,text/plain" class="sr-only-file" data-file-action="import-exam-comments" data-exam-id="${escapeHtml(examId)}" />
+        <button type="button" class="btn btn-outlined" data-action="go-exams">
+          ${ICONS.apps}
+          <span>Exámenes</span>
+        </button>
+      </div>
+    </section>
   `;
 
   const excludedNoticeHtml =
@@ -810,7 +1469,7 @@ function renderHomeScreen() {
               ${bank.tiedCount + bank.noVotesCount} preguntas excluidas del banco
             </div>
             <div style="font-size:12.5px;color:var(--on-tertiary-container);opacity:0.85;">
-              ${bank.tiedCount} con empate comunitario y ${bank.noVotesCount} sin votos (#367). Toca para ver el detalle.
+              ${bank.tiedCount} con empate comunitario y ${bank.noVotesCount} sin votos. Toca para ver el detalle.
             </div>
           </div>
         </button>
@@ -921,6 +1580,8 @@ function renderHomeScreen() {
           </div>
         </section>
 
+        ${commentsCardHtml}
+
         ${excludedNoticeHtml}
 
         <button type="button" class="btn btn-primary btn-lg btn-full" data-action="open-config" data-pool="" data-random="">
@@ -933,7 +1594,8 @@ function renderHomeScreen() {
 }
 
 function renderConfigScreen() {
-  const metrics = getComputedMetrics();
+  const examId = state.selectedExamId || DEFAULT_EXAM_ID;
+  const metrics = getComputedMetrics(examId);
   const cfg = state.config;
   const onlyUnansweredChecked = cfg.selectedPool === PoolType.UNANSWERED_ONLY;
   const availablePoolCount =
@@ -951,6 +1613,8 @@ function renderConfigScreen() {
       : availablePoolCount;
 
   const excludedCount = state.bank?.excludedQuestions.length || 0;
+  const hasSpanish = state.bank?.hasSpanishTranslation !== false;
+  const infoText = `${hasSpanish ? 'Idioma principal: inglés (puedes cambiar a castellano en cualquier pregunta sin salir del test).' : 'Idioma del banco: inglés.'}${excludedCount > 0 ? ` ${excludedCount} preguntas empatadas o sin votos excluidas.` : ''}`;
 
   return {
     ambient: false,
@@ -1069,11 +1733,11 @@ function renderConfigScreen() {
           </div>
         </section>
 
-        ${excludedCount > 0
+        ${excludedCount > 0 || hasSpanish
           ? `
             <div style="display:flex;align-items:flex-start;gap:8px;font-size:12.5px;color:var(--on-surface-variant);">
               <span style="flex-shrink:0;">${ICONS.info}</span>
-              <span>Idioma principal: inglés (puedes cambiar a castellano en cualquier pregunta sin salir del test). ${excludedCount} preguntas empatadas o sin votos excluidas.</span>
+              <span>${escapeHtml(infoText)}</span>
             </div>
           `
           : ''}
@@ -1107,6 +1771,8 @@ function renderActiveTestScreen() {
     };
   }
 
+  const examId = session.examId || state.selectedExamId || DEFAULT_EXAM_ID;
+  const hasSpanish = state.bank.hasSpanishTranslation !== false;
   const questions = session.questionNumbers.map((n) => state.bank.questionsByNumber.get(n)).filter(Boolean);
   if (questions.length === 0) {
     return {
@@ -1129,10 +1795,10 @@ function renderActiveTestScreen() {
   const isPracticeRevealed =
     session.mode === TestMode.PRACTICE && (session.revealedNumbers || []).includes(question.number);
   const isLast = safeIdx === total - 1;
-  const progressRec = state.progressByQuestion[String(question.number)] || null;
+  const progressRec = getExamProgressRecord(examId, question.number);
   const currentOverride = progressRec?.manualOverride || ManualOverride.NONE;
   const canCheckPractice = selectedSet.size >= question.requiredSelectionCount;
-  const lang = session.displayLanguage || DisplayLanguage.EN;
+  const lang = hasSpanish ? (session.displayLanguage || DisplayLanguage.EN) : DisplayLanguage.EN;
   const progressPct = Math.round(((safeIdx + 1) / total) * 100);
 
   const overrideBadgeHtml =
@@ -1204,6 +1870,7 @@ function renderActiveTestScreen() {
         </div>
         ${renderCommunityVotesCard(question)}
         ${renderOverrideButtons(question.number, currentOverride)}
+        ${renderCommunityCommentsSection(question.number, 'practice')}
       </section>
     `;
   } else if (session.mode === TestMode.EXAM) {
@@ -1254,8 +1921,10 @@ function renderActiveTestScreen() {
             </div>
           </div>
           <div class="top-actions">
-            ${renderLanguageToggle(lang)}
-            <button type="button" class="icon-btn" title="Reportar traducción" aria-label="Reportar traducción" data-action="open-report" data-q="${question.number}">${ICONS.flag}</button>
+            ${renderLanguageToggle(lang, hasSpanish)}
+            ${hasSpanish
+              ? `<button type="button" class="icon-btn" title="Reportar traducción" aria-label="Reportar traducción" data-action="open-report" data-q="${question.number}">${ICONS.flag}</button>`
+              : ''}
             <button type="button" class="icon-btn" title="Mapa de preguntas" aria-label="Mapa de preguntas" data-action="open-grid">${ICONS.apps}</button>
           </div>
         </div>
@@ -1309,11 +1978,13 @@ function renderSummaryScreen() {
     };
   }
 
+  const examId = session.examId || state.selectedExamId || DEFAULT_EXAM_ID;
+  const hasSpanish = state.bank.hasSpanishTranslation !== false;
   const questions = session.questionNumbers.map((n) => state.bank.questionsByNumber.get(n)).filter(Boolean);
   const items = questions.map((q) => {
     const selected = session.answersByQuestion[String(q.number)] || '';
     const autoCorrect = isSelectionCorrect(q, selected);
-    const override = state.progressByQuestion[String(q.number)]?.manualOverride || ManualOverride.NONE;
+    const override = getExamProgressRecord(examId, q.number)?.manualOverride || ManualOverride.NONE;
     const effectiveCorrect =
       override === ManualOverride.FORCED_CORRECT
         ? true
@@ -1328,7 +1999,7 @@ function renderSummaryScreen() {
   const failedCount = items.length - correctCount;
   const manualCount = items.filter((i) => i.override !== ManualOverride.NONE).length;
   const percent = Math.round((correctCount / total) * 100);
-  const lang = session.displayLanguage || DisplayLanguage.EN;
+  const lang = hasSpanish ? (session.displayLanguage || DisplayLanguage.EN) : DisplayLanguage.EN;
 
   const filtered = items.filter((item) => {
     if (state.summaryFilter === 'FAILED') return !item.effectiveCorrect;
@@ -1371,10 +2042,15 @@ function renderSummaryScreen() {
             </div>
             ${renderCommunityVotesCard(q)}
             ${renderOverrideButtons(q.number, override)}
-            <button type="button" class="btn btn-outlined btn-full" data-action="open-report" data-q="${q.number}">
-              ${ICONS.flag}
-              <span>Reportar error de traducción</span>
-            </button>
+            ${renderCommunityCommentsSection(q.number, 'summary')}
+            ${hasSpanish
+              ? `
+                <button type="button" class="btn btn-outlined btn-full" data-action="open-report" data-q="${q.number}">
+                  ${ICONS.flag}
+                  <span>Reportar error de traducción</span>
+                </button>
+              `
+              : ''}
           </div>
         `
         : `<p style="margin:0;font-size:12.5px;color:var(--on-surface-variant);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;">${escapeHtml(qText)}</p>`;
@@ -1404,7 +2080,7 @@ function renderSummaryScreen() {
         <div class="top-bar-inner">
           <h1 class="top-title">Resumen del test</h1>
           <div class="top-actions">
-            ${renderLanguageToggle(lang)}
+            ${renderLanguageToggle(lang, hasSpanish)}
           </div>
         </div>
       </header>
@@ -1445,9 +2121,11 @@ function renderSummaryScreen() {
 }
 
 function renderTranslationsScreen() {
-  const allReports = Object.values(state.reportsById).sort(
-    (a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0)
-  );
+  const activeExamId = state.selectedExamId;
+  const allReports = Object.values(state.reportsById)
+    .filter((r) => !activeExamId || (r.examId || DEFAULT_EXAM_ID) === activeExamId)
+    .sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0));
+
   const filtered = allReports.filter((rep) => {
     if (state.registryFilter === 'OPEN') return rep.status !== TranslationReportStatus.REVIEWED;
     if (state.registryFilter === 'REVIEWED') return rep.status === TranslationReportStatus.REVIEWED;
@@ -1483,11 +2161,13 @@ function renderTranslationsScreen() {
           .map((rep) => {
             const isReviewed = rep.status === TranslationReportStatus.REVIEWED;
             const partLabel = PART_LABELS_ES[rep.affectedPart] || rep.affectedPart;
+            const examBadge = (rep.examId || DEFAULT_EXAM_ID).toUpperCase();
             return `
               <article class="card card-md">
                 <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-                  <div style="display:flex;align-items:center;gap:8px;">
+                  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
                     <span class="mono-stat">Pregunta #${rep.questionNumber}</span>
+                    <span class="tag-chip tag-neutral mono-badge">${escapeHtml(examBadge)}</span>
                     <span class="tag-chip tag-primary">${escapeHtml(partLabel)}</span>
                   </div>
                   <span class="tag-chip ${isReviewed ? 'tag-secondary' : 'tag-tertiary'}">
@@ -1709,6 +2389,59 @@ function renderModal() {
         <button type="button" class="btn btn-primary" data-action="submit-report">${isEditing ? 'Guardar cambios' : 'Guardar en registro'}</button>
       </div>
     `;
+  } else if (state.modal === 'import_exam') {
+    const p = state.modalPayload || {};
+    contentHtml = `
+      <div style="display:flex;align-items:center;justify-content:space-between;">
+        <h2 class="top-title">Importar nuevo examen</h2>
+        <button type="button" class="icon-btn" aria-label="Cerrar" data-action="close-modal">${ICONS.close}</button>
+      </div>
+      <p style="margin:0;font-size:13px;color:var(--on-surface-variant);">
+        Sube el JSON principal de preguntas y, opcionalmente, la traducción al castellano y su archivo <code>comments.txt</code>.
+      </p>
+      <div style="display:flex;flex-direction:column;gap:10px;">
+        <input id="import-exam-title" type="text" maxlength="80" class="text-input" placeholder="Nombre del examen * (Ej. Professional Cloud Architect)" value="${escapeHtml(p.title || '')}" />
+        <div style="display:flex;gap:8px;">
+          <input id="import-exam-code" type="text" maxlength="8" class="text-input" style="flex:1;" placeholder="Siglas (PCA)" value="${escapeHtml(p.shortCode || '')}" />
+          <input id="import-exam-provider" type="text" maxlength="40" class="text-input" style="flex:1.4;" placeholder="Proveedor" value="${escapeHtml(p.provider || 'Google Cloud')}" />
+        </div>
+        <input id="import-exam-desc" type="text" maxlength="160" class="text-input" placeholder="Descripción (opcional)" value="${escapeHtml(p.description || '')}" />
+
+        <label for="pick-custom-questions" class="file-picker-btn ${p.questionsText ? 'loaded' : ''}">
+          <span>${p.questionsName ? `1. ${escapeHtml(p.questionsName)} ✓` : '1. Seleccionar questions.json *'}</span>
+          ${ICONS.upload}
+        </label>
+        <input id="pick-custom-questions" type="file" accept=".json,application/json" class="sr-only-file" data-file-action="import-draft-file" data-field="questions" />
+
+        <label for="pick-custom-es" class="file-picker-btn ${p.questionsEsText ? 'loaded' : ''}">
+          <span>${p.questionsEsName ? `2. ${escapeHtml(p.questionsEsName)} ✓` : '2. Traducción ES (opcional)'}</span>
+          ${ICONS.upload}
+        </label>
+        <input id="pick-custom-es" type="file" accept=".json,application/json" class="sr-only-file" data-file-action="import-draft-file" data-field="questionsEs" />
+
+        <label for="pick-custom-comments" class="file-picker-btn ${p.commentsText ? 'loaded' : ''}">
+          <span>${p.commentsName ? `3. ${escapeHtml(p.commentsName)} ✓` : '3. Archivo comments.txt (opcional)'}</span>
+          ${ICONS.forum}
+        </label>
+        <input id="pick-custom-comments" type="file" accept=".json,.txt,application/json,text/plain" class="sr-only-file" data-file-action="import-draft-file" data-field="comments" />
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:4px;">
+        <button type="button" class="btn btn-text" data-action="close-modal">Cancelar</button>
+        <button type="button" class="btn btn-primary" data-action="submit-import-exam">Importar</button>
+      </div>
+    `;
+  } else if (state.modal === 'delete_exam') {
+    const target = state.modalPayload;
+    contentHtml = `
+      <h2 class="top-title">¿Eliminar examen personalizado?</h2>
+      <p style="margin:0;font-size:14px;color:var(--on-surface-variant);">
+        Se eliminará '${escapeHtml(target?.title || '')}' y sus archivos importados de este navegador.
+      </p>
+      <div style="display:flex;justify-content:flex-end;gap:10px;">
+        <button type="button" class="btn btn-text" data-action="close-modal">Cancelar</button>
+        <button type="button" class="btn btn-error" data-action="confirm-delete-exam" data-exam-id="${escapeHtml(target?.id || '')}">Eliminar</button>
+      </div>
+    `;
   }
 
   modalRoot.innerHTML = `
@@ -1732,7 +2465,7 @@ function render(options = {}) {
     appEl.innerHTML = `
       <div class="loading-screen">
         <div class="spinner" aria-hidden="true"></div>
-        <p style="color:var(--on-surface-variant);">Cargando banco bilingüe ACE…</p>
+        <p style="color:var(--on-surface-variant);">Cargando exámenes…</p>
       </div>
     `;
     renderModal();
@@ -1743,8 +2476,9 @@ function render(options = {}) {
     appEl.className = 'app-shell';
     appEl.innerHTML = `
       <div class="empty-state">
-        <h1 class="top-title">No se pudo cargar el banco de preguntas</h1>
+        <h1 class="top-title">No se pudo cargar el catálogo de exámenes</h1>
         <p style="color:var(--error);max-width:480px;">${escapeHtml(state.loadError)}</p>
+        <button type="button" class="btn btn-primary" data-action="go-exams">Ver exámenes</button>
       </div>
     `;
     renderModal();
@@ -1752,7 +2486,8 @@ function render(options = {}) {
   }
 
   let view;
-  if (state.route === 'config') view = renderConfigScreen();
+  if (state.route === 'exams') view = renderExamsHubScreen();
+  else if (state.route === 'config') view = renderConfigScreen();
   else if (state.route === 'test') view = renderActiveTestScreen();
   else if (state.route === 'summary') view = renderSummaryScreen();
   else if (state.route === 'translations') view = renderTranslationsScreen();
@@ -1789,8 +2524,48 @@ document.addEventListener('click', async (e) => {
     case 'toggle-theme':
       toggleTheme();
       break;
+    case 'go-exams':
+      state.route = 'exams';
+      state.modal = null;
+      state.loadError = null;
+      render({ scrollTop: true });
+      break;
+    case 'select-exam':
+      await selectAndOpenExam(target.dataset.examId);
+      break;
+    case 'open-import-exam':
+      state.modal = 'import_exam';
+      state.modalPayload = {
+        title: '',
+        shortCode: '',
+        provider: 'Google Cloud',
+        description: '',
+        questionsText: '',
+        questionsName: '',
+        questionsEsText: '',
+        questionsEsName: '',
+        commentsText: '',
+        commentsName: '',
+      };
+      renderModal();
+      break;
+    case 'submit-import-exam':
+      await handleImportCustomExamSubmit();
+      break;
+    case 'ask-delete-exam': {
+      const ex = getAllExams().find((item) => item.id === target.dataset.examId);
+      if (ex) {
+        state.modal = 'delete_exam';
+        state.modalPayload = ex;
+        renderModal();
+      }
+      break;
+    }
+    case 'confirm-delete-exam':
+      await deleteCustomExam(target.dataset.examId);
+      break;
     case 'go-home':
-      state.route = 'home';
+      state.route = state.selectedExamId ? 'home' : 'exams';
       state.modal = null;
       render({ scrollTop: true });
       break;
@@ -1803,6 +2578,7 @@ document.addEventListener('click', async (e) => {
     }
     case 'resume-session':
       state.activeSessionId = target.dataset.session;
+      state.commentsUi.expanded = {};
       state.route = 'test';
       render({ scrollTop: true });
       break;
@@ -1903,6 +2679,32 @@ document.addEventListener('click', async (e) => {
     case 'mark-correct':
       applyManualOverride(Number(target.dataset.q), ManualOverride.FORCED_CORRECT);
       break;
+    case 'toggle-comments': {
+      const ckey = target.dataset.ckey;
+      state.commentsUi.expanded[ckey] = !state.commentsUi.expanded[ckey];
+      render();
+      break;
+    }
+    case 'comments-sort': {
+      const ckey = target.dataset.ckey;
+      state.commentsUi.sort[ckey] = target.dataset.sort;
+      state.commentsUi.limit[ckey] = 15;
+      render();
+      break;
+    }
+    case 'comments-filter-choice': {
+      const ckey = target.dataset.ckey;
+      state.commentsUi.onlyWithChoice[ckey] = !state.commentsUi.onlyWithChoice[ckey];
+      state.commentsUi.limit[ckey] = 15;
+      render();
+      break;
+    }
+    case 'comments-more': {
+      const ckey = target.dataset.ckey;
+      state.commentsUi.limit[ckey] = (state.commentsUi.limit[ckey] || 15) + 20;
+      render();
+      break;
+    }
     case 'summary-filter':
       state.summaryFilter = target.dataset.filter;
       render();
@@ -1912,9 +2714,10 @@ document.addEventListener('click', async (e) => {
       const session = state.sessionsById[state.activeSessionId];
       const q = state.bank?.questionsByNumber.get(qNum);
       if (!session || !q) break;
+      const examId = session.examId || state.selectedExamId || DEFAULT_EXAM_ID;
       const selected = session.answersByQuestion[String(qNum)] || '';
       const autoCorrect = isSelectionCorrect(q, selected);
-      const override = state.progressByQuestion[String(qNum)]?.manualOverride || ManualOverride.NONE;
+      const override = getExamProgressRecord(examId, qNum)?.manualOverride || ManualOverride.NONE;
       const effectiveCorrect =
         override === ManualOverride.FORCED_CORRECT
           ? true
@@ -1993,12 +2796,16 @@ document.addEventListener('click', async (e) => {
       deleteReport(target.dataset.id);
       break;
     case 'export-reports': {
-      const json = buildTranslationExportJson(Object.values(state.reportsById));
+      const activeExamId = state.selectedExamId;
+      const list = Object.values(state.reportsById).filter(
+        (r) => !activeExamId || (r.examId || DEFAULT_EXAM_ID) === activeExamId
+      );
+      const json = buildTranslationExportJson(list);
       const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = 'ace_translation_reports.json';
+      a.download = `${activeExamId || 'exam'}_translation_reports.json`;
       document.body.appendChild(a);
       a.click();
       a.remove();
@@ -2006,7 +2813,7 @@ document.addEventListener('click', async (e) => {
       if (navigator.clipboard?.writeText) {
         navigator.clipboard.writeText(json).catch(() => {});
       }
-      showToast('Registro exportado (ace_translation_reports.json).');
+      showToast('Registro exportado.');
       break;
     }
     case 'google-sign-in':
@@ -2039,8 +2846,50 @@ document.addEventListener('click', async (e) => {
   }
 });
 
-document.addEventListener('change', (e) => {
+document.addEventListener('change', async (e) => {
   const target = e.target;
+  const fileAction = target?.dataset?.fileAction;
+
+  if (fileAction === 'import-exam-comments') {
+    const file = target.files?.[0];
+    const examId = target.dataset.examId || state.selectedExamId || DEFAULT_EXAM_ID;
+    target.value = '';
+    if (file) {
+      await handleImportCommentsFile(examId, file);
+    }
+    return;
+  }
+
+  if (fileAction === 'import-draft-file') {
+    const file = target.files?.[0];
+    const field = target.dataset.field;
+    if (file && state.modalPayload) {
+      // Preserve form text inputs before re-rendering modal
+      const titleEl = document.getElementById('import-exam-title');
+      const codeEl = document.getElementById('import-exam-code');
+      const provEl = document.getElementById('import-exam-provider');
+      const descEl = document.getElementById('import-exam-desc');
+      if (titleEl) state.modalPayload.title = titleEl.value;
+      if (codeEl) state.modalPayload.shortCode = codeEl.value;
+      if (provEl) state.modalPayload.provider = provEl.value;
+      if (descEl) state.modalPayload.description = descEl.value;
+
+      const text = await file.text();
+      if (field === 'questions') {
+        state.modalPayload.questionsText = text;
+        state.modalPayload.questionsName = file.name;
+      } else if (field === 'questionsEs') {
+        state.modalPayload.questionsEsText = text;
+        state.modalPayload.questionsEsName = file.name;
+      } else if (field === 'comments') {
+        state.modalPayload.commentsText = text;
+        state.modalPayload.commentsName = file.name;
+      }
+      renderModal();
+    }
+    return;
+  }
+
   const action = target?.dataset?.action;
   if (!action) return;
 
@@ -2066,10 +2915,10 @@ document.addEventListener('input', (e) => {
   if (target?.dataset?.action === 'cfg-custom-input') {
     const digits = String(target.value || '').replace(/\D/g, '').slice(0, 3);
     state.config.customCountText = digits;
-    // Update start button text dynamically without losing input focus
     const btn = document.querySelector('[data-action="start-configured-test"] span');
     if (btn) {
-      const metrics = getComputedMetrics();
+      const examId = state.selectedExamId || DEFAULT_EXAM_ID;
+      const metrics = getComputedMetrics(examId);
       const avail =
         state.config.selectedPool === PoolType.ALL
           ? metrics.eligibleCount
@@ -2109,15 +2958,33 @@ document.addEventListener('keydown', (e) => {
 
 async function init() {
   try {
-    const [resEn, resEs] = await Promise.all([
-      fetch('./data/questions_en.json'),
-      fetch('./data/questions_es.json'),
-    ]);
-    if (!resEn.ok || !resEs.ok) {
-      throw new Error('No se pudieron descargar los archivos JSON del banco de preguntas.');
+    const resCatalog = await fetch('./exams/catalog.json');
+    if (!resCatalog.ok) {
+      throw new Error('No se pudo descargar el catálogo de exámenes.');
     }
-    const [rawEn, rawEs] = await Promise.all([resEn.json(), resEs.json()]);
-    state.bank = buildQuestionBank(rawEn, rawEs);
+    state.bundledCatalog = await resCatalog.json();
+
+    // Seamless upgrade for existing v1 users who already have ACE progress/sessions
+    let savedId = localStorage.getItem(STORAGE_KEYS.SELECTED_EXAM);
+    if (!savedId) {
+      const hasLegacyData =
+        Object.keys(state.progressByQuestion).length > 0 ||
+        Object.keys(state.sessionsById).length > 0;
+      if (hasLegacyData) {
+        savedId = DEFAULT_EXAM_ID;
+        localStorage.setItem(STORAGE_KEYS.SELECTED_EXAM, savedId);
+      }
+    }
+
+    const allIds = new Set(getAllExams().map((e) => e.id));
+    if (savedId && allIds.has(savedId)) {
+      await loadExamById(savedId);
+      state.route = 'home';
+    } else {
+      state.selectedExamId = null;
+      state.route = 'exams';
+    }
+
     state.isLoading = false;
     state.loadError = null;
   } catch (err) {
@@ -2125,12 +2992,11 @@ async function init() {
     state.loadError =
       window.location.protocol === 'file:'
         ? 'Estás abriendo index.html directamente desde file://. Publícalo en GitHub Pages o ábrelo con un servidor HTTP local (por ejemplo: npx serve docs).'
-        : err?.message || 'Error cargando el banco bilingüe ACE.';
+        : err?.message || 'Error cargando los exámenes.';
   }
 
   render();
 
-  // Wire Firebase Auth + Firestore real-time sync
   await checkRedirectSignIn();
   subscribeAuthState((user) => {
     const prevUid = state.currentUser?.uid || null;

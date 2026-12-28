@@ -1,14 +1,21 @@
 package com.example.model
 
 import com.example.data.local.QuestionProgressEntity
+import com.squareup.moshi.Moshi
+import com.squareup.moshi.Types
 
 object QuestionEvaluation {
 
     private val externalXmlRegex = Regex("""\[sampleXML/[^\]]+\]""", RegexOption.IGNORE_CASE)
+    private val digitsRegex = Regex("""\d+""")
+    private val numericEntityRegex = Regex("""&#(x?[0-9a-fA-F]+);""")
+    private val examIdCleanRegex = Regex("""[^a-z0-9_\-]""")
+    private val moshi: Moshi = Moshi.Builder().build()
 
     fun buildQuestionBank(
         rawEn: List<RawQuestionEn>,
-        rawEs: List<RawQuestionEs>,
+        rawEs: List<RawQuestionEs> = emptyList(),
+        examId: String = "ace",
     ): QuestionBankSummary {
         val esByNumber = rawEs.associateBy { it.number }
         val eligible = mutableListOf<QuestionItem>()
@@ -21,7 +28,10 @@ object QuestionEvaluation {
 
             val maxVotes = sortedVotes.firstOrNull()?.value ?: 0
             val topCount = sortedVotes.count { it.value == maxVotes && maxVotes > 0 }
-            val isNoVotes = itemEn.noVotes || votes.isEmpty() || maxVotes <= 0
+            val hasExplicitAccepted = itemEn.acceptedAnswers.any { it.isNotBlank() }
+            val isNoVotes = itemEn.noVotes ||
+                (votes.isEmpty() && !hasExplicitAccepted) ||
+                (votes.isNotEmpty() && maxVotes <= 0 && !hasExplicitAccepted)
             val isTie = !isNoVotes && (itemEn.hasTie || topCount > 1)
 
             if (isNoVotes) {
@@ -45,11 +55,11 @@ object QuestionEvaluation {
                 continue
             }
 
-            val topWinnerKey = sortedVotes.first().key.trim().uppercase()
-            val normalizedAccepted = if (itemEn.acceptedAnswers.isNotEmpty()) {
+            val topWinnerKey = sortedVotes.firstOrNull()?.key?.trim()?.uppercase().orEmpty()
+            val normalizedAccepted = if (hasExplicitAccepted) {
                 itemEn.acceptedAnswers.map { it.trim().uppercase() }.filter { it.isNotEmpty() }
             } else {
-                listOf(topWinnerKey)
+                listOf(topWinnerKey).filter { it.isNotEmpty() }
             }
 
             val totalVotes = sortedVotes.sumOf { it.value }.coerceAtLeast(1)
@@ -97,11 +107,81 @@ object QuestionEvaluation {
         }
 
         return QuestionBankSummary(
+            examId = examId,
             eligibleQuestions = eligible,
             questionsByNumber = eligible.associateBy { it.number },
             excludedQuestions = excluded.sortedBy { it.number },
             totalRawCount = rawEn.size,
+            hasSpanishTranslation = rawEs.isNotEmpty(),
         )
+    }
+
+    fun parseCommentsJson(jsonText: String): Map<Int, List<QuestionComment>> {
+        val trimmed = jsonText.trim()
+        if (trimmed.isEmpty()) return emptyMap()
+        val listType = Types.newParameterizedType(List::class.java, RawQuestionComment::class.java)
+        val mapType = Types.newParameterizedType(Map::class.java, String::class.java, listType)
+        val adapter = moshi.adapter<Map<String, List<RawQuestionComment>>>(mapType)
+        val rawMap = adapter.fromJson(trimmed).orEmpty()
+        val result = LinkedHashMap<Int, List<QuestionComment>>(rawMap.size)
+        for ((key, items) in rawMap) {
+            val qNum = key.trim().toIntOrNull() ?: continue
+            val mapped = items.mapIndexed { idx, raw ->
+                val count = parseUpvotesCount(raw.upvotes)
+                QuestionComment(
+                    id = raw.id.ifBlank { "${qNum}_$idx" },
+                    author = raw.author.ifBlank { "Anónimo" },
+                    date = raw.date.trim(),
+                    text = unescapeHtmlEntities(raw.text).trim(),
+                    selectedAnswers = raw.selected.map { it.trim().uppercase() }.filter { it.isNotEmpty() },
+                    upvotesCount = count,
+                    upvotesLabel = raw.upvotes.trim().ifBlank { "$count" },
+                    isReply = raw.reply,
+                )
+            }
+            result[qNum] = mapped
+        }
+        return result
+    }
+
+    fun parseUpvotesCount(raw: String?): Int {
+        if (raw.isNullOrBlank()) return 0
+        return digitsRegex.find(raw)?.value?.toIntOrNull() ?: 0
+    }
+
+    fun unescapeHtmlEntities(input: String): String {
+        if (!input.contains('&')) return input
+        var text = input
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'")
+            .replace("&#39;", "'")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&nbsp;", " ")
+        text = numericEntityRegex.replace(text) { match ->
+            val codeRaw = match.groupValues[1]
+            val codePoint = if (codeRaw.startsWith("x", ignoreCase = true)) {
+                codeRaw.substring(1).toIntOrNull(16)
+            } else {
+                codeRaw.toIntOrNull(10)
+            }
+            if (codePoint != null && codePoint in 1..0x10FFFF) {
+                String(Character.toChars(codePoint))
+            } else {
+                match.value
+            }
+        }
+        return text.replace("&amp;", "&")
+    }
+
+    fun sanitizeExamId(raw: String): String {
+        val cleaned = raw.trim()
+            .lowercase()
+            .replace(Regex("""[\s.]+"""), "_")
+            .replace(examIdCleanRegex, "")
+            .trim('_')
+            .take(40)
+        return cleaned.ifBlank { "exam_${System.currentTimeMillis().toString().takeLast(6)}" }
     }
 
     fun normalizeSelection(letters: Collection<String>): String =

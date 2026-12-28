@@ -69,9 +69,94 @@ export const PART_LABELS_ES = {
 
 const EXTERNAL_XML_REGEX = /\[sampleXML\/[^\]]+\]/i;
 
-export function buildQuestionBank(rawEn = [], rawEs = []) {
+export function sanitizeExamId(raw) {
+  const cleaned = String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[\s.]+/g, '_')
+    .replace(/[^a-z0-9_-]/g, '')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 40);
+  return cleaned || `exam_${String(Date.now()).slice(-6)}`;
+}
+
+export function progressStorageKey(examId, questionNumber) {
+  const eid = String(examId || 'ace').trim() || 'ace';
+  return `${eid}::${Math.trunc(Number(questionNumber))}`;
+}
+
+export function decodeHtmlEntities(input) {
+  const raw = String(input ?? '');
+  if (!raw.includes('&')) return raw;
+  let text = raw
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&#39;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&nbsp;/g, ' ');
+  text = text.replace(/&#(x?[0-9a-fA-F]+);/g, (match, codeRaw) => {
+    const codePoint = codeRaw.toLowerCase().startsWith('x')
+      ? parseInt(codeRaw.slice(1), 16)
+      : parseInt(codeRaw, 10);
+    if (Number.isFinite(codePoint) && codePoint > 0 && codePoint <= 0x10ffff) {
+      return String.fromCodePoint(codePoint);
+    }
+    return match;
+  });
+  return text.replace(/&amp;/g, '&');
+}
+
+export function parseUpvotesCount(raw) {
+  if (!raw) return 0;
+  const m = String(raw).match(/\d+/);
+  return m ? parseInt(m[0], 10) : 0;
+}
+
+export function parseCommentsJson(input) {
+  let rawMap = null;
+  if (typeof input === 'string') {
+    const trimmed = input.trim();
+    if (!trimmed) return new Map();
+    rawMap = JSON.parse(trimmed);
+  } else if (input && typeof input === 'object' && !Array.isArray(input)) {
+    rawMap = input;
+  } else {
+    return new Map();
+  }
+
+  if (!rawMap || typeof rawMap !== 'object' || Array.isArray(rawMap)) {
+    throw new Error('El archivo de comentarios debe ser un objeto JSON indexado por número de pregunta.');
+  }
+
+  const result = new Map();
+  for (const [key, items] of Object.entries(rawMap)) {
+    const qNum = parseInt(String(key).trim(), 10);
+    if (!Number.isFinite(qNum) || !Array.isArray(items)) continue;
+    const mapped = items.map((raw, idx) => {
+      const count = parseUpvotesCount(raw?.upvotes);
+      return {
+        id: String(raw?.id || `${qNum}_${idx}`),
+        author: String(raw?.author || '').trim() || 'Anónimo',
+        date: String(raw?.date || '').trim(),
+        text: decodeHtmlEntities(String(raw?.text || '')).trim(),
+        selectedAnswers: Array.isArray(raw?.selected)
+          ? raw.selected.map((s) => String(s || '').trim().toUpperCase()).filter(Boolean)
+          : [],
+        upvotesCount: count,
+        upvotesLabel: String(raw?.upvotes || '').trim() || String(count),
+        isReply: Boolean(raw?.reply),
+      };
+    });
+    result.set(qNum, mapped);
+  }
+  return result;
+}
+
+export function buildQuestionBank(rawEn = [], rawEs = [], examId = 'ace') {
+  const esList = Array.isArray(rawEs) ? rawEs : [];
   const esByNumber = new Map();
-  for (const item of rawEs) {
+  for (const item of esList) {
     esByNumber.set(Number(item.number), item);
   }
 
@@ -89,7 +174,16 @@ export function buildQuestionBank(rawEn = [], rawEs = []) {
 
     const maxVotes = sortedVotes.length > 0 ? Number(sortedVotes[0][1]) : 0;
     const topCount = sortedVotes.filter(([, count]) => Number(count) === maxVotes && maxVotes > 0).length;
-    const isNoVotes = Boolean(itemEn.noVotes) || sortedVotes.length === 0 || maxVotes <= 0;
+    const rawAccepted = Array.isArray(itemEn.acceptedAnswers) ? itemEn.acceptedAnswers : [];
+    const normalizedAccepted = rawAccepted
+      .map((a) => String(a).trim().toUpperCase())
+      .filter((a) => a.length > 0);
+    const hasExplicitAccepted = normalizedAccepted.length > 0;
+
+    const isNoVotes =
+      Boolean(itemEn.noVotes) ||
+      (sortedVotes.length === 0 && !hasExplicitAccepted) ||
+      (sortedVotes.length > 0 && maxVotes <= 0 && !hasExplicitAccepted);
     const isTie = !isNoVotes && (Boolean(itemEn.hasTie) || topCount > 1);
 
     if (isNoVotes) {
@@ -114,12 +208,12 @@ export function buildQuestionBank(rawEn = [], rawEs = []) {
       continue;
     }
 
-    const topWinnerKey = String(sortedVotes[0][0]).trim().toUpperCase();
-    const rawAccepted = Array.isArray(itemEn.acceptedAnswers) ? itemEn.acceptedAnswers : [];
-    const normalizedAccepted = rawAccepted
-      .map((a) => String(a).trim().toUpperCase())
-      .filter((a) => a.length > 0);
-    const finalAccepted = normalizedAccepted.length > 0 ? normalizedAccepted : [topWinnerKey];
+    const topWinnerKey = sortedVotes.length > 0 ? String(sortedVotes[0][0]).trim().toUpperCase() : '';
+    const finalAccepted = hasExplicitAccepted
+      ? normalizedAccepted
+      : topWinnerKey
+        ? [topWinnerKey]
+        : [];
 
     const sumVotes = sortedVotes.reduce((acc, [, c]) => acc + Number(c), 0);
     const totalVotes = Math.max(1, sumVotes);
@@ -177,10 +271,12 @@ export function buildQuestionBank(rawEn = [], rawEs = []) {
 
   const questionsByNumber = new Map(eligible.map((q) => [q.number, q]));
   return {
+    examId,
     eligibleQuestions: eligible,
     questionsByNumber,
     excludedQuestions: excluded.sort((a, b) => a.number - b.number),
     totalRawCount: rawEn.length,
+    hasSpanishTranslation: esList.length > 0,
     tiedCount: excluded.filter((e) => e.reason === 'TIE').length,
     noVotesCount: excluded.filter((e) => e.reason === 'NO_VOTES').length,
   };
@@ -249,7 +345,7 @@ export function effectiveStatus(progress) {
   return parseStatus(progress.currentStatus);
 }
 
-export function computeAutomaticOutcomeRecord(questionNumber, existing, isCorrect, now) {
+export function computeAutomaticOutcomeRecord(questionNumber, existing, isCorrect, now, examId = 'ace') {
   const prevOverride = parseManualOverride(existing?.manualOverride);
   let nextOverride = prevOverride;
   if (!isCorrect) {
@@ -264,6 +360,7 @@ export function computeAutomaticOutcomeRecord(questionNumber, existing, isCorrec
   }
 
   return {
+    examId: String(existing?.examId || examId || 'ace'),
     questionNumber,
     everFailed: Boolean(existing?.everFailed) || !isCorrect,
     currentStatus: nextStatus,
@@ -274,9 +371,11 @@ export function computeAutomaticOutcomeRecord(questionNumber, existing, isCorrec
   };
 }
 
-export function computeManualOverrideRecord(questionNumber, existing, override, now) {
+export function computeManualOverrideRecord(questionNumber, existing, override, now, examId = 'ace') {
+  const resolvedExamId = String(existing?.examId || examId || 'ace');
   if (override === ManualOverride.FORCED_FAILED) {
     return {
+      examId: resolvedExamId,
       questionNumber,
       everFailed: true,
       currentStatus: QuestionOutcomeStatus.FAILED,
@@ -288,6 +387,7 @@ export function computeManualOverrideRecord(questionNumber, existing, override, 
   }
   if (override === ManualOverride.FORCED_CORRECT) {
     return {
+      examId: resolvedExamId,
       questionNumber,
       everFailed: Boolean(existing?.everFailed),
       currentStatus: QuestionOutcomeStatus.CORRECT,
@@ -298,6 +398,7 @@ export function computeManualOverrideRecord(questionNumber, existing, override, 
     };
   }
   return {
+    examId: resolvedExamId,
     questionNumber,
     everFailed: Boolean(existing?.everFailed),
     currentStatus: existing?.currentStatus || QuestionOutcomeStatus.UNSEEN,
@@ -409,6 +510,7 @@ export function buildTranslationExportJson(reports = []) {
   return JSON.stringify(
     sorted.map((r) => ({
       reportId: r.reportId,
+      examId: r.examId || 'ace',
       questionNumber: r.questionNumber,
       affectedPart: r.affectedPart,
       status: r.status,

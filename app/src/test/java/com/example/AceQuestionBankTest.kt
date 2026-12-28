@@ -12,11 +12,14 @@ import com.example.model.ExclusionReason
 import com.example.model.ManualOverride
 import com.example.model.QuestionEvaluation
 import com.example.model.QuestionOutcomeStatus
+import com.example.model.RawChoice
+import com.example.model.RawQuestionEn
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -28,14 +31,26 @@ import org.robolectric.annotation.Config
 class AceQuestionBankTest {
 
     @Test
-    fun `loads bilingual JSONs excludes ties and noVotes and evaluates community winner`() = runTest {
+    fun `loads bundled catalog, bilingual JSONs, comments, and evaluates community winner`() = runTest {
         val context = ApplicationProvider.getApplicationContext<Context>()
-        val summary = QuestionBankLoader(context).loadBank()
+        val loader = QuestionBankLoader(context)
+        val catalog = loader.loadBundledCatalog()
+        assertTrue(catalog.any { it.id == "ace" })
 
+        val aceEntry = catalog.first { it.id == "ace" }
+        val loaded = loader.loadExam(aceEntry)
+        val summary = loaded.bank
+
+        assertEquals("ace", summary.examId)
+        assertTrue(summary.hasSpanishTranslation)
         assertEquals(334, summary.totalRawCount)
         assertEquals(325, summary.eligibleQuestions.size)
         assertEquals(8, summary.tiedCount)
         assertEquals(1, summary.noVotesCount)
+
+        // Seeded example comments.txt includes Q#1 and Q#2
+        assertTrue(loaded.commentsByQuestion[1].orEmpty().isNotEmpty())
+        assertTrue(loaded.commentsByQuestion[2].orEmpty().isNotEmpty())
 
         val excluded367 = summary.excludedQuestions.firstOrNull { it.number == 367 }
         assertNotNull(excluded367)
@@ -60,8 +75,87 @@ class AceQuestionBankTest {
     }
 
     @Test
+    fun `parses comments json upvotes html entities replies and selected answers`() {
+        val sampleJson = """
+            {
+              "1": [
+                {
+                  "id": "c1",
+                  "author": "cloud_user",
+                  "date": "2024-01-10",
+                  "text": "I &quot;prefer&quot; B &amp; C&#39;s approach.",
+                  "selected": ["b"],
+                  "upvotes": "89 times",
+                  "reply": false
+                },
+                {
+                  "id": "c2",
+                  "author": "helper",
+                  "date": "2024-01-11",
+                  "text": "Agreed &lt;100%&gt;",
+                  "selected": [],
+                  "upvotes": "4 times",
+                  "reply": true
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val parsed = QuestionEvaluation.parseCommentsJson(sampleJson)
+        val comments = parsed[1]
+        assertNotNull(comments)
+        assertEquals(2, comments!!.size)
+
+        assertEquals(89, comments[0].upvotesCount)
+        assertEquals("I \"prefer\" B & C's approach.", comments[0].text)
+        assertEquals(listOf("B"), comments[0].selectedAnswers)
+        assertFalse(comments[0].isReply)
+
+        assertEquals(4, comments[1].upvotesCount)
+        assertEquals("Agreed <100%>", comments[1].text)
+        assertTrue(comments[1].isReply)
+    }
+
+    @Test
+    fun `builds single-language custom exam with explicit acceptedAnswers and empty community`() {
+        val raw = listOf(
+            RawQuestionEn(
+                id = "pca_1",
+                number = 1,
+                text = "Which service fits global SQL?",
+                choices = listOf(
+                    RawChoice("A", "Cloud SQL"),
+                    RawChoice("B", "Cloud Spanner"),
+                ),
+                community = emptyMap(),
+                acceptedAnswers = listOf("B"),
+            ),
+            RawQuestionEn(
+                id = "pca_2",
+                number = 2,
+                text = "No votes and no accepted answer",
+                choices = listOf(RawChoice("A", "Opt A")),
+                community = emptyMap(),
+                acceptedAnswers = emptyList(),
+            ),
+        )
+
+        val summary = QuestionEvaluation.buildQuestionBank(rawEn = raw, rawEs = emptyList(), examId = "pca")
+        assertEquals("pca", summary.examId)
+        assertFalse(summary.hasSpanishTranslation)
+        assertEquals(1, summary.eligibleQuestions.size)
+        assertEquals(1, summary.noVotesCount)
+        assertEquals("B", summary.questionsByNumber[1]?.primaryWinnerAnswer)
+        assertEquals(
+            "Which service fits global SQL?",
+            summary.questionsByNumber[1]?.textFor(DisplayLanguage.ES),
+        )
+    }
+
+    @Test
     fun `manual overrides govern failed pool inclusion accurately`() {
         val failedAuto = QuestionProgressEntity(
+            examId = "ace",
             questionNumber = 59,
             everFailed = true,
             currentStatus = QuestionOutcomeStatus.FAILED.name,
@@ -80,6 +174,7 @@ class AceQuestionBankTest {
         assertEquals(QuestionOutcomeStatus.CORRECT, QuestionEvaluation.effectiveStatus(forcedCorrect))
 
         val forcedFailed = QuestionProgressEntity(
+            examId = "ace",
             questionNumber = 1,
             everFailed = false,
             currentStatus = QuestionOutcomeStatus.CORRECT.name,
@@ -93,15 +188,48 @@ class AceQuestionBankTest {
     }
 
     @Test
-    fun `room persists incomplete session for exact resume`() = runTest {
+    fun `room isolates multi-exam progress and active sessions by examId`() = runTest {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val db = Room.inMemoryDatabaseBuilder(context, AceDatabase::class.java)
             .allowMainThreadQueries()
             .build()
         val dao = db.appDao()
 
+        dao.upsertProgress(
+            QuestionProgressEntity(
+                examId = "ace",
+                questionNumber = 1,
+                everFailed = false,
+                currentStatus = QuestionOutcomeStatus.CORRECT.name,
+                manualOverride = ManualOverride.NONE.name,
+                attempts = 1,
+                correctCount = 1,
+                updatedAt = 1000L,
+            ),
+        )
+        dao.upsertProgress(
+            QuestionProgressEntity(
+                examId = "pca",
+                questionNumber = 1,
+                everFailed = true,
+                currentStatus = QuestionOutcomeStatus.FAILED.name,
+                manualOverride = ManualOverride.NONE.name,
+                attempts = 1,
+                correctCount = 0,
+                updatedAt = 2000L,
+            ),
+        )
+
+        val aceProgress = dao.observeProgressByExam("ace").first()
+        val pcaProgress = dao.observeProgressByExam("pca").first()
+        assertEquals(1, aceProgress.size)
+        assertEquals(1, pcaProgress.size)
+        assertEquals(QuestionOutcomeStatus.CORRECT.name, aceProgress.first().currentStatus)
+        assertEquals(QuestionOutcomeStatus.FAILED.name, pcaProgress.first().currentStatus)
+
         val session = TestSessionEntity(
             sessionId = "sess_resume_test",
+            examId = "ace",
             mode = "PRACTICE",
             poolType = "ALL",
             selectionType = "RANDOM",
@@ -116,11 +244,13 @@ class AceQuestionBankTest {
         )
         dao.upsertSession(session)
 
-        val active = dao.observeActiveSession().first()
-        assertNotNull(active)
-        assertEquals("sess_resume_test", active?.sessionId)
-        assertEquals(1, active?.currentIndex)
-        assertEquals("ES", active?.displayLanguage)
+        val activeAce = dao.observeActiveSessionForExam("ace").first()
+        val activePca = dao.observeActiveSessionForExam("pca").first()
+        assertNotNull(activeAce)
+        assertNull(activePca)
+        assertEquals("sess_resume_test", activeAce?.sessionId)
+        assertEquals(1, activeAce?.currentIndex)
+        assertEquals("ES", activeAce?.displayLanguage)
         db.close()
     }
 
@@ -129,6 +259,7 @@ class AceQuestionBankTest {
         assertTrue(QuestionEvaluation.isUnanswered(null))
 
         val unseen = QuestionProgressEntity(
+            examId = "ace",
             questionNumber = 10,
             everFailed = false,
             currentStatus = QuestionOutcomeStatus.UNSEEN.name,

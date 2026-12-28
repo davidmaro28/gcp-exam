@@ -5,9 +5,13 @@
       "description": "Tracks user mastery, failed pool membership, and manual status overrides per exam question.",
       "type": "object",
       "properties": {
+        "examId": {
+          "type": "string",
+          "description": "Optional exam identifier (e.g. 'ace', 'pca'). Missing examId is treated as 'ace'."
+        },
         "questionNumber": {
           "type": "integer",
-          "description": "Original ACE question number from the question bank (1-9999)."
+          "description": "Original question number from the exam bank (1-9999)."
         },
         "everFailed": {
           "type": "boolean",
@@ -63,6 +67,10 @@
       "description": "Persisted practice or exam session allowing seamless resume across restarts and devices.",
       "type": "object",
       "properties": {
+        "examId": {
+          "type": "string",
+          "description": "Optional exam identifier (e.g. 'ace', 'pca'). Missing examId is treated as 'ace'."
+        },
         "mode": {
           "type": "string",
           "enum": ["PRACTICE", "EXAM"],
@@ -138,6 +146,10 @@
       "description": "User-submitted report flagging an inaccurate Spanish translation for future correction.",
       "type": "object",
       "properties": {
+        "examId": {
+          "type": "string",
+          "description": "Optional exam identifier (e.g. 'ace', 'pca'). Missing examId is treated as 'ace'."
+        },
         "questionNumber": {
           "type": "integer",
           "description": "Question number containing the translation issue."

@@ -4,6 +4,9 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -11,7 +14,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
 import androidx.credentials.CredentialManager
 import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -23,22 +27,26 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import androidx.compose.ui.platform.LocalContext
 import com.example.data.remote.attemptSilentGoogleSignIn
 import com.example.data.remote.authStateFlow
 import com.example.model.PoolType
 import com.example.ui.components.AccountSyncBottomSheet
 import com.example.ui.screens.ActiveTestScreen
+import com.example.ui.screens.ExamsHubScreen
 import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.TestConfigScreen
 import com.example.ui.screens.TestSummaryScreen
 import com.example.ui.screens.TranslationRegistryScreen
 import com.example.ui.theme.AceExamTheme
+import com.example.ui.viewmodel.ExamsHubViewModel
 import com.example.ui.viewmodel.HomeViewModel
 import com.example.ui.viewmodel.TestSessionViewModel
 import com.example.ui.viewmodel.TranslationRegistryViewModel
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
 
+private const val ROUTE_EXAMS = "exams"
 private const val ROUTE_HOME = "home"
 private const val ROUTE_CONFIG = "config"
 private const val ROUTE_TEST = "test"
@@ -68,6 +76,15 @@ fun AceExamApp() {
         .authStateFlow()
         .collectAsStateWithLifecycle(initialValue = Firebase.auth.currentUser)
 
+    val hubViewModel: ExamsHubViewModel = viewModel(
+        factory = viewModelFactory {
+            initializer {
+                val app = checkNotNull(this[APPLICATION_KEY]) as AceApplication
+                ExamsHubViewModel(app.repository)
+            }
+        }
+    )
+
     val homeViewModel: HomeViewModel = viewModel(
         factory = viewModelFactory {
             initializer {
@@ -77,6 +94,7 @@ fun AceExamApp() {
         }
     )
 
+    val hubUiState by hubViewModel.uiState.collectAsStateWithLifecycle()
     val homeUiState by homeViewModel.uiState.collectAsStateWithLifecycle()
     val configError by homeViewModel.configError.collectAsStateWithLifecycle()
     var showSyncSheet by remember { mutableStateOf(false) }
@@ -100,14 +118,55 @@ fun AceExamApp() {
         }
     }
 
+    if (!hubUiState.hasInitialized) {
+        Box(
+            modifier = Modifier.fillMaxSize(),
+            contentAlignment = Alignment.Center,
+        ) {
+            CircularProgressIndicator()
+        }
+        return
+    }
+
+    val startDestination = remember {
+        if (!hubUiState.selectedExamId.isNullOrBlank()) ROUTE_HOME else ROUTE_EXAMS
+    }
+
     NavHost(
         navController = navController,
-        startDestination = ROUTE_HOME,
+        startDestination = startDestination,
     ) {
+        composable(ROUTE_EXAMS) {
+            ExamsHubScreen(
+                uiState = hubUiState,
+                currentUser = currentUser,
+                onSelectExam = { examId ->
+                    hubViewModel.selectExam(examId) {
+                        navController.navigate(ROUTE_HOME) {
+                            launchSingleTop = true
+                        }
+                    }
+                },
+                onImportCommentsForExam = hubViewModel::importCommentsForExam,
+                onImportCustomExam = hubViewModel::importCustomExam,
+                onDeleteCustomExam = hubViewModel::deleteCustomExam,
+                onClearMessages = hubViewModel::clearMessages,
+                onOpenSyncSheet = { showSyncSheet = true },
+            )
+        }
+
         composable(ROUTE_HOME) {
             HomeScreen(
                 uiState = homeUiState,
                 currentUser = currentUser,
+                onOpenExamsHub = {
+                    val poppedToExams = navController.popBackStack(ROUTE_EXAMS, inclusive = false)
+                    if (!poppedToExams) {
+                        navController.navigate(ROUTE_EXAMS) {
+                            launchSingleTop = true
+                        }
+                    }
+                },
                 onResumeSession = { sessionId ->
                     navController.navigate("$ROUTE_TEST/$sessionId")
                 },
@@ -123,6 +182,8 @@ fun AceExamApp() {
                 onOpenSyncSheet = {
                     showSyncSheet = true
                 },
+                onImportCommentsUri = homeViewModel::importCommentsForActiveExam,
+                onClearCommentsStatus = homeViewModel::clearCommentsStatus,
             )
         }
 
@@ -149,6 +210,7 @@ fun AceExamApp() {
                 failedPoolCount = homeUiState.failedPoolCount,
                 unansweredCount = homeUiState.unansweredCount,
                 excludedCount = bank?.excludedQuestions?.size ?: 0,
+                hasSpanishTranslation = bank?.hasSpanishTranslation ?: true,
                 initialPool = initialPool,
                 initialSelectionRandom = initialRandom,
                 configError = configError,

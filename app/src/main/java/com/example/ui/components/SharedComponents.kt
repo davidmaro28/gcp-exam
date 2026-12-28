@@ -1,5 +1,6 @@
 package com.example.ui.components
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -30,11 +31,14 @@ import androidx.compose.material.icons.outlined.CloudDone
 import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ErrorOutline
+import androidx.compose.material.icons.outlined.ExpandLess
+import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.Forum
 import androidx.compose.material.icons.outlined.Groups
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Sync
+import androidx.compose.material.icons.outlined.ThumbUp
 import androidx.compose.material.icons.outlined.Translate
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -56,6 +60,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -78,6 +83,7 @@ import com.example.model.DisplayLanguage
 import com.example.model.ExcludedQuestionInfo
 import com.example.model.ExclusionReason
 import com.example.model.ManualOverride
+import com.example.model.QuestionComment
 import com.example.model.QuestionItem
 import com.example.ui.theme.MonoBadgeTextStyle
 import com.example.ui.theme.MonoStatTextStyle
@@ -92,8 +98,14 @@ fun LanguageTogglePill(
     selectedLanguage: DisplayLanguage,
     onSelect: (DisplayLanguage) -> Unit,
     modifier: Modifier = Modifier,
+    hasSpanishTranslation: Boolean = true,
     testTagPrefix: String = "lang_toggle",
 ) {
+    val visibleLangs = if (hasSpanishTranslation) {
+        DisplayLanguage.entries
+    } else {
+        listOf(DisplayLanguage.EN)
+    }
     Surface(
         modifier = modifier,
         shape = RoundedCornerShape(14.dp),
@@ -104,8 +116,8 @@ fun LanguageTogglePill(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.padding(2.dp),
         ) {
-            DisplayLanguage.entries.forEach { lang ->
-                val isSelected = lang == selectedLanguage
+            visibleLangs.forEach { lang ->
+                val isSelected = if (hasSpanishTranslation) lang == selectedLanguage else true
                 val containerColor by animateColorAsState(
                     targetValue = if (isSelected) {
                         MaterialTheme.colorScheme.primary
@@ -128,7 +140,7 @@ fun LanguageTogglePill(
                         .heightIn(min = 44.dp)
                         .clip(RoundedCornerShape(11.dp))
                         .background(containerColor)
-                        .clickable { onSelect(lang) }
+                        .clickable(enabled = hasSpanishTranslation) { onSelect(lang) }
                         .padding(horizontal = 14.dp, vertical = 10.dp)
                         .testTag("${testTagPrefix}_${lang.code.lowercase()}"),
                 ) {
@@ -827,3 +839,267 @@ fun AccountSyncBottomSheet(
         }
     }
 }
+
+private enum class CommentsSortMode(val labelEs: String) {
+    TOP_VOTED("Más votados"),
+    ORIGINAL("Orden original"),
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun CommunityCommentsSection(
+    questionNumber: Int,
+    comments: List<QuestionComment>,
+    modifier: Modifier = Modifier,
+    testTagPrefix: String = "comments",
+) {
+    // CRITICAL: Always collapsed by default when answering/reviewing each question.
+    var expanded by remember(questionNumber) { mutableStateOf(false) }
+    var sortMode by remember(questionNumber) { mutableStateOf(CommentsSortMode.TOP_VOTED) }
+    var onlyWithChoice by remember(questionNumber) { mutableStateOf(false) }
+    var visibleLimit by remember(questionNumber) { mutableIntStateOf(15) }
+
+    val sortedAndFiltered = remember(comments, sortMode, onlyWithChoice) {
+        val base = if (onlyWithChoice) {
+            comments.filter { it.selectedAnswers.isNotEmpty() }
+        } else {
+            comments
+        }
+        when (sortMode) {
+            CommentsSortMode.TOP_VOTED -> base.sortedByDescending { it.upvotesCount }
+            CommentsSortMode.ORIGINAL -> base
+        }
+    }
+    val hasAnyWithSelected = remember(comments) { comments.any { it.selectedAnswers.isNotEmpty() } }
+
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        OutlinedButton(
+            onClick = { expanded = !expanded },
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .testTag("${testTagPrefix}_toggle_$questionNumber"),
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.Forum,
+                contentDescription = null,
+                modifier = Modifier.size(18.dp),
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = if (expanded) {
+                    "Ocultar comentarios (${comments.size})"
+                } else {
+                    "Ver comentarios (${comments.size})"
+                },
+                style = MaterialTheme.typography.labelLarge,
+                modifier = Modifier.weight(1f),
+            )
+            Icon(
+                imageVector = if (expanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                contentDescription = null,
+            )
+        }
+
+        AnimatedVisibility(visible = expanded) {
+            if (comments.isEmpty()) {
+                Surface(
+                    shape = MaterialTheme.shapes.medium,
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                ) {
+                    Text(
+                        text = "No hay comentarios cargados en comments.txt para la pregunta #$questionNumber. Puedes importar tu archivo comments.txt completo desde el panel del examen o en el Hub de exámenes.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(14.dp),
+                    )
+                }
+            } else {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        CommentsSortMode.entries.forEach { mode ->
+                            FilterChip(
+                                selected = sortMode == mode,
+                                onClick = {
+                                    sortMode = mode
+                                    visibleLimit = 15
+                                },
+                                label = { Text(mode.labelEs) },
+                                modifier = Modifier.heightIn(min = 48.dp),
+                            )
+                        }
+                        if (hasAnyWithSelected) {
+                            FilterChip(
+                                selected = onlyWithChoice,
+                                onClick = {
+                                    onlyWithChoice = !onlyWithChoice
+                                    visibleLimit = 15
+                                },
+                                label = { Text("Con letra elegida") },
+                                modifier = Modifier.heightIn(min = 48.dp),
+                            )
+                        }
+                    }
+
+                    if (sortedAndFiltered.isEmpty()) {
+                        Text(
+                            text = "Ningún comentario coincide con el filtro actual.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    } else {
+                        val visibleItems = sortedAndFiltered.take(visibleLimit)
+                        visibleItems.forEach { comment ->
+                            CommentEntryCard(comment = comment)
+                        }
+
+                        if (sortedAndFiltered.size > visibleLimit) {
+                            val remaining = sortedAndFiltered.size - visibleLimit
+                            OutlinedButton(
+                                onClick = { visibleLimit += 20 },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("${testTagPrefix}_load_more_$questionNumber"),
+                            ) {
+                                Text("Mostrar más comentarios ($remaining restantes)")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CommentEntryCard(comment: QuestionComment) {
+    val startPad = if (comment.isReply) 18.dp else 0.dp
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = startPad),
+        shape = MaterialTheme.shapes.medium,
+        colors = CardDefaults.cardColors(
+            containerColor = if (comment.isReply) {
+                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.42f)
+            } else {
+                MaterialTheme.colorScheme.surface
+            },
+        ),
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (comment.isReply) {
+                MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)
+            } else {
+                MaterialTheme.colorScheme.outlineVariant
+            },
+        ),
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = comment.author,
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        if (comment.isReply) {
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                            ) {
+                                Text(
+                                    text = "Respuesta",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                )
+                            }
+                        }
+                    }
+                    if (comment.date.isNotBlank()) {
+                        Text(
+                            text = comment.date,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (comment.selectedAnswers.isNotEmpty()) {
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                        ) {
+                            Text(
+                                text = "Eligió ${comment.selectedAnswers.joinToString("")}",
+                                style = MonoBadgeTextStyle.copy(
+                                    fontSize = MaterialTheme.typography.labelSmall.fontSize
+                                ),
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                            )
+                        }
+                    }
+                    if (comment.upvotesCount > 0) {
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.ThumbUp,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.size(12.dp),
+                                )
+                                Text(
+                                    text = "${comment.upvotesCount}",
+                                    style = MonoBadgeTextStyle.copy(
+                                        fontSize = MaterialTheme.typography.labelSmall.fontSize
+                                    ),
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            Text(
+                text = comment.text,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+        }
+    }
+}
+

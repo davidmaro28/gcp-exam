@@ -1,18 +1,23 @@
 package com.example.data
 
 import android.content.Context
+import android.net.Uri
 import com.example.data.local.AceDatabase
 import com.example.data.local.AppDao
+import com.example.data.local.CustomExamEntity
 import com.example.data.local.QuestionBankLoader
 import com.example.data.local.QuestionProgressEntity
 import com.example.data.local.TestSessionEntity
 import com.example.data.local.TranslationReportEntity
 import com.example.data.remote.CloudSyncRepository
+import com.example.data.remote.ProgressKey
 import com.example.model.AffectedTranslationPart
 import com.example.model.DisplayLanguage
+import com.example.model.ExamCatalogEntry
 import com.example.model.ManualOverride
 import com.example.model.PoolType
 import com.example.model.QuestionBankSummary
+import com.example.model.QuestionComment
 import com.example.model.QuestionEvaluation
 import com.example.model.QuestionItem
 import com.example.model.QuestionOutcomeStatus
@@ -25,12 +30,16 @@ import com.google.firebase.auth.auth
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -47,6 +56,7 @@ sealed interface SyncStatusState {
 
 data class DecodedTestSession(
     val entity: TestSessionEntity,
+    val examId: String,
     val mode: TestMode,
     val poolType: PoolType,
     val selectionType: SelectionType,
@@ -58,6 +68,7 @@ data class DecodedTestSession(
     val completed: Boolean,
 )
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class AceRepository(
     context: Context,
     private val dao: AppDao = AceDatabase.getInstance(context).appDao(),
@@ -65,10 +76,61 @@ class AceRepository(
     private val cloudSync: CloudSyncRepository = CloudSyncRepository(context),
     private val auth: FirebaseAuth = Firebase.auth,
 ) {
+    private val appContext = context.applicationContext
+    private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private val _selectedExamId = MutableStateFlow<String?>(null)
+    val selectedExamId: StateFlow<String?> = _selectedExamId.asStateFlow()
+
+    private val _hasInitialized = MutableStateFlow(false)
+    val hasInitialized: StateFlow<Boolean> = _hasInitialized.asStateFlow()
+
+    private val _bundledCatalog = MutableStateFlow<List<ExamCatalogEntry>>(emptyList())
+    private val _commentsRefreshTick = MutableStateFlow(0)
+
+    val availableExams: StateFlow<List<ExamCatalogEntry>> = combine(
+        _bundledCatalog,
+        dao.observeCustomExams(),
+        _commentsRefreshTick,
+    ) { bundled, customList, _ ->
+        val bundledRefreshed = bundled.map { entry ->
+            entry.copy(hasImportedCommentsOverride = loader.importedCommentsFile(entry.id).exists())
+        }
+        val customEntries = customList.map { c ->
+            ExamCatalogEntry(
+                id = c.examId,
+                shortCode = c.shortCode,
+                title = c.title,
+                provider = c.provider,
+                description = c.description,
+                primaryLanguage = c.primaryLanguage,
+                secondaryLanguage = c.secondaryLanguage,
+                questionsPath = loader.importedQuestionsFile(c.examId).absolutePath,
+                questionsEsPath = if (c.hasEsTranslation) loader.importedQuestionsEsFile(c.examId).absolutePath else null,
+                commentsPath = if (c.hasCommentsFile) loader.importedCommentsFile(c.examId).absolutePath else null,
+                isCustom = true,
+                hasImportedCommentsOverride = loader.importedCommentsFile(c.examId).exists(),
+            )
+        }
+        bundledRefreshed + customEntries
+    }.stateIn(repoScope, SharingStarted.Eagerly, emptyList())
+
+    val activeExam: StateFlow<ExamCatalogEntry?> = combine(
+        availableExams,
+        _selectedExamId,
+    ) { exams, selId ->
+        if (selId.isNullOrBlank()) null else exams.firstOrNull { it.id == selId }
+    }.stateIn(repoScope, SharingStarted.Eagerly, null)
 
     private val _questionBank = MutableStateFlow<QuestionBankSummary?>(null)
     val questionBank: StateFlow<QuestionBankSummary?> = _questionBank.asStateFlow()
+
+    private val _commentsByQuestion = MutableStateFlow<Map<Int, List<QuestionComment>>>(emptyMap())
+    val commentsByQuestion: StateFlow<Map<Int, List<QuestionComment>>> = _commentsByQuestion.asStateFlow()
+
+    private val _hasImportedCommentsOverride = MutableStateFlow(false)
+    val hasImportedCommentsOverride: StateFlow<Boolean> = _hasImportedCommentsOverride.asStateFlow()
 
     private val _bankLoadError = MutableStateFlow<String?>(null)
     val bankLoadError: StateFlow<String?> = _bankLoadError.asStateFlow()
@@ -76,32 +138,245 @@ class AceRepository(
     private val _syncStatus = MutableStateFlow<SyncStatusState>(SyncStatusState.Idle)
     val syncStatus: StateFlow<SyncStatusState> = _syncStatus.asStateFlow()
 
-    val progressByQuestion: StateFlow<Map<Int, QuestionProgressEntity>> =
+    val allProgressByExam: StateFlow<Map<String, List<QuestionProgressEntity>>> =
         dao.observeAllProgress()
+            .map { list -> list.groupBy { it.examId.ifBlank { DEFAULT_EXAM_ID } } }
+            .stateIn(repoScope, SharingStarted.Eagerly, emptyMap())
+
+    val progressByQuestion: StateFlow<Map<Int, QuestionProgressEntity>> =
+        _selectedExamId.flatMapLatest { examId ->
+            if (examId.isNullOrBlank()) {
+                flowOf(emptyList())
+            } else {
+                dao.observeProgressByExam(examId)
+            }
+        }
             .map { list -> list.associateBy { it.questionNumber } }
             .stateIn(repoScope, SharingStarted.Eagerly, emptyMap())
 
     val activeSession: Flow<DecodedTestSession?> =
-        dao.observeActiveSession().map { entity -> entity?.let(::decodeSession) }
+        _selectedExamId.flatMapLatest { examId ->
+            if (examId.isNullOrBlank()) {
+                flowOf(null)
+            } else {
+                dao.observeActiveSessionForExam(examId)
+            }
+        }.map { entity -> entity?.let(::decodeSession) }
+
+    val allActiveSessionsByExam: Flow<Map<String, DecodedTestSession>> =
+        dao.observeAllIncompleteSessions()
+            .map { sessions ->
+                val result = LinkedHashMap<String, DecodedTestSession>()
+                for (s in sessions) {
+                    val eid = s.examId.ifBlank { DEFAULT_EXAM_ID }
+                    if (!result.containsKey(eid)) {
+                        result[eid] = decodeSession(s)
+                    }
+                }
+                result
+            }
 
     val translationReports: Flow<List<TranslationReportEntity>> =
-        dao.observeAllTranslationReports()
+        _selectedExamId.flatMapLatest { examId ->
+            if (examId.isNullOrBlank()) {
+                dao.observeAllTranslationReports()
+            } else {
+                dao.observeTranslationReportsByExam(examId)
+            }
+        }
 
     init {
         repoScope.launch {
-            loadBankIfNeeded()
+            initializeCatalogAndDefaultExam()
         }
     }
 
-    suspend fun loadBankIfNeeded() {
-        if (_questionBank.value != null) return
+    private suspend fun initializeCatalogAndDefaultExam() {
         try {
-            _questionBank.value = loader.loadBank()
+            val bundled = loader.loadBundledCatalog()
+            _bundledCatalog.value = bundled
+
+            var savedId = prefs.getString(PREF_SELECTED_EXAM_ID, null)?.takeIf { it.isNotBlank() }
+            if (savedId == null) {
+                // Seamless upgrade for v1 ACE users who already have local progress or sessions
+                val hasLegacyData = dao.getAllProgressOnce().isNotEmpty() || dao.getAllSessionsOnce().isNotEmpty()
+                if (hasLegacyData) {
+                    savedId = DEFAULT_EXAM_ID
+                    prefs.edit().putString(PREF_SELECTED_EXAM_ID, savedId).apply()
+                }
+            }
+
+            val customExams = dao.getCustomExamsOnce()
+            val allIds = bundled.map { it.id } + customExams.map { it.examId }
+            val validSavedId = savedId?.takeIf { it in allIds }
+
+            if (validSavedId != null) {
+                _selectedExamId.value = validSavedId
+                loadExamByIdInternal(validSavedId)
+            } else {
+                _selectedExamId.value = null
+            }
             _bankLoadError.value = null
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            _bankLoadError.value = e.localizedMessage ?: "No se pudo cargar el catálogo de exámenes."
+        } finally {
+            _hasInitialized.value = true
+        }
+    }
+
+    suspend fun selectExam(examId: String): Result<Unit> {
+        val cleanId = examId.trim()
+        prefs.edit().putString(PREF_SELECTED_EXAM_ID, cleanId).apply()
+        _selectedExamId.value = cleanId
+        return loadExamByIdInternal(cleanId)
+    }
+
+    private suspend fun loadExamByIdInternal(examId: String): Result<Unit> {
+        return try {
+            val bundled = _bundledCatalog.value.ifEmpty {
+                loader.loadBundledCatalog().also { _bundledCatalog.value = it }
+            }
+            val customList = dao.getCustomExamsOnce().map { c ->
+                ExamCatalogEntry(
+                    id = c.examId,
+                    shortCode = c.shortCode,
+                    title = c.title,
+                    provider = c.provider,
+                    description = c.description,
+                    primaryLanguage = c.primaryLanguage,
+                    secondaryLanguage = c.secondaryLanguage,
+                    questionsPath = loader.importedQuestionsFile(c.examId).absolutePath,
+                    questionsEsPath = if (c.hasEsTranslation) loader.importedQuestionsEsFile(c.examId).absolutePath else null,
+                    commentsPath = if (c.hasCommentsFile) loader.importedCommentsFile(c.examId).absolutePath else null,
+                    isCustom = true,
+                    hasImportedCommentsOverride = loader.importedCommentsFile(c.examId).exists(),
+                )
+            }
+            val entry = (bundled + customList).firstOrNull { it.id == examId }
+                ?: throw IllegalStateException("No se encontró el examen '$examId'.")
+
+            _questionBank.value = null
+            _commentsByQuestion.value = emptyMap()
+            _bankLoadError.value = null
+
+            val loaded = loader.loadExam(entry)
+            _questionBank.value = loaded.bank
+            _commentsByQuestion.value = loaded.commentsByQuestion
+            _hasImportedCommentsOverride.value = loaded.hasImportedCommentsOverride
+            _bankLoadError.value = null
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
             _bankLoadError.value = e.localizedMessage ?: "No se pudo cargar el banco de preguntas."
+            Result.failure(e)
+        }
+    }
+
+    suspend fun importCommentsForExam(examId: String, uri: Uri): Result<Int> {
+        return try {
+            val parsed = loader.saveImportedComments(examId, uri)
+            if (_selectedExamId.value == examId) {
+                _commentsByQuestion.value = parsed
+                _hasImportedCommentsOverride.value = true
+            }
+            val custom = dao.getCustomExamsOnce().firstOrNull { it.examId == examId }
+            if (custom != null) {
+                dao.upsertCustomExam(
+                    custom.copy(
+                        hasCommentsFile = true,
+                        updatedAt = System.currentTimeMillis(),
+                    )
+                )
+            }
+            _commentsRefreshTick.value += 1
+            Result.success(parsed.size)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun importCustomExam(
+        title: String,
+        shortCode: String,
+        provider: String,
+        description: String,
+        questionsUri: Uri,
+        questionsEsUri: Uri?,
+        commentsUri: Uri?,
+    ): Result<ExamCatalogEntry> {
+        return try {
+            val cleanTitle = title.trim().ifBlank { "Examen personalizado" }
+            val cleanCode = shortCode.trim().uppercase().take(8).ifBlank {
+                cleanTitle.take(4).uppercase()
+            }
+            val baseId = QuestionEvaluation.sanitizeExamId(cleanCode.ifBlank { cleanTitle })
+            val existingIds = availableExams.value.map { it.id }.toSet()
+            var candidateId = baseId
+            var suffix = 2
+            while (candidateId in existingIds) {
+                candidateId = "${baseId.take(34)}_$suffix"
+                suffix++
+            }
+
+            val (summary, hasComments) = loader.saveImportedExamFiles(
+                examId = candidateId,
+                questionsUri = questionsUri,
+                questionsEsUri = questionsEsUri,
+                commentsUri = commentsUri,
+            )
+
+            val now = System.currentTimeMillis()
+            val entity = CustomExamEntity(
+                examId = candidateId,
+                shortCode = cleanCode,
+                title = cleanTitle,
+                provider = provider.trim().ifBlank { "Personalizado" },
+                description = description.trim().ifBlank {
+                    "Banco importado con ${summary.eligibleQuestions.size} preguntas válidas."
+                },
+                primaryLanguage = "EN",
+                secondaryLanguage = if (summary.hasSpanishTranslation) "ES" else null,
+                hasEsTranslation = summary.hasSpanishTranslation,
+                hasCommentsFile = hasComments,
+                createdAt = now,
+                updatedAt = now,
+            )
+            dao.upsertCustomExam(entity)
+            selectExam(candidateId)
+
+            val entry = ExamCatalogEntry(
+                id = entity.examId,
+                shortCode = entity.shortCode,
+                title = entity.title,
+                provider = entity.provider,
+                description = entity.description,
+                primaryLanguage = entity.primaryLanguage,
+                secondaryLanguage = entity.secondaryLanguage,
+                questionsPath = loader.importedQuestionsFile(candidateId).absolutePath,
+                questionsEsPath = if (entity.hasEsTranslation) loader.importedQuestionsEsFile(candidateId).absolutePath else null,
+                commentsPath = if (entity.hasCommentsFile) loader.importedCommentsFile(candidateId).absolutePath else null,
+                isCustom = true,
+                hasImportedCommentsOverride = hasComments,
+            )
+            Result.success(entry)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun deleteCustomExam(examId: String) {
+        val custom = dao.getCustomExamsOnce().firstOrNull { it.examId == examId } ?: return
+        dao.deleteCustomExam(custom.examId)
+        loader.deleteImportedExamFiles(custom.examId)
+        if (_selectedExamId.value == examId) {
+            selectExam(DEFAULT_EXAM_ID)
         }
     }
 
@@ -115,9 +390,13 @@ class AceRepository(
         randomCount: Int,
         shuffleAllQuestions: Boolean,
     ): Result<String> {
+        val examId = _selectedExamId.value ?: DEFAULT_EXAM_ID
         val bank = _questionBank.value ?: return Result.failure(
             IllegalStateException("El banco de preguntas aún se está cargando.")
         )
+        if (bank.examId != examId) {
+            return Result.failure(IllegalStateException("Sincronizando el examen seleccionado, intenta de nuevo."))
+        }
         val progress = progressByQuestion.value
         val candidatePool = when (poolType) {
             PoolType.ALL -> bank.eligibleQuestions
@@ -151,11 +430,13 @@ class AceRepository(
         }
 
         val now = System.currentTimeMillis()
-        val sessionId = "sess_${UUID.randomUUID().toString().replace("-", "").take(16)}"
+        val rand = UUID.randomUUID().toString().replace("-", "").take(16)
+        val sessionId = if (examId == DEFAULT_EXAM_ID) "sess_$rand" else "sess_${examId}_$rand"
         val questionNums = selectedQuestions.map { it.number }
 
         val entity = TestSessionEntity(
             sessionId = sessionId,
+            examId = examId,
             mode = mode.name,
             poolType = poolType.name,
             selectionType = selectionType.name,
@@ -169,7 +450,7 @@ class AceRepository(
             updatedAt = now,
         )
 
-        dao.closeOtherIncompleteSessions(keepSessionId = sessionId, updatedAt = now)
+        dao.closeOtherIncompleteSessions(examId = examId, keepSessionId = sessionId, updatedAt = now)
         dao.upsertSession(entity)
         pushSessionInBackground(entity)
         return Result.success(sessionId)
@@ -229,6 +510,7 @@ class AceRepository(
         val current = dao.getSessionByIdOnce(sessionId) ?: return
         val bank = _questionBank.value ?: return
         val question = bank.questionsByNumber[questionNumber] ?: return
+        val examId = current.examId.ifBlank { DEFAULT_EXAM_ID }
 
         val revealed = cloudSync.decodeIntList(current.revealedNumbersJson).toMutableSet()
         val alreadyRevealed = !revealed.add(questionNumber)
@@ -246,14 +528,15 @@ class AceRepository(
             val answers = cloudSync.decodeAnswersMap(current.answersJson)
             val selected = answers[questionNumber.toString()]
             val isCorrect = QuestionEvaluation.isSelectionCorrect(question, selected)
-            recordAutomaticOutcome(questionNumber = questionNumber, isCorrect = isCorrect, now = now)
+            recordAutomaticOutcome(examId = examId, questionNumber = questionNumber, isCorrect = isCorrect, now = now)
         }
     }
 
     suspend fun completeSession(sessionId: String) {
         val current = dao.getSessionByIdOnce(sessionId) ?: return
         if (current.completed) return
-        val bank = _questionBank.value
+        val examId = current.examId.ifBlank { DEFAULT_EXAM_ID }
+        val bank = _questionBank.value?.takeIf { it.examId == examId }
         val qNums = cloudSync.decodeIntList(current.questionNumbersJson)
         val answers = cloudSync.decodeAnswersMap(current.answersJson)
         val revealed = cloudSync.decodeIntList(current.revealedNumbersJson).toSet()
@@ -267,8 +550,8 @@ class AceRepository(
                 val selected = answers[qNum.toString()]
                 if (selected.isNullOrBlank()) continue
                 val isCorrect = QuestionEvaluation.isSelectionCorrect(question, selected)
-                val existing = dao.getProgressForQuestion(qNum)
-                updatedEntities += computeAutomaticOutcomeEntity(qNum, existing, isCorrect, now)
+                val existing = dao.getProgressForQuestion(examId, qNum)
+                updatedEntities += computeAutomaticOutcomeEntity(examId, qNum, existing, isCorrect, now)
             }
             if (updatedEntities.isNotEmpty()) {
                 dao.upsertProgressList(updatedEntities)
@@ -287,11 +570,14 @@ class AceRepository(
     suspend fun applyManualOverride(
         questionNumber: Int,
         override: ManualOverride,
+        examIdOverride: String? = null,
     ) {
-        val existing = dao.getProgressForQuestion(questionNumber)
+        val examId = examIdOverride ?: _selectedExamId.value ?: DEFAULT_EXAM_ID
+        val existing = dao.getProgressForQuestion(examId, questionNumber)
         val now = System.currentTimeMillis()
         val updated = when (override) {
             ManualOverride.FORCED_FAILED -> QuestionProgressEntity(
+                examId = examId,
                 questionNumber = questionNumber,
                 everFailed = true,
                 currentStatus = QuestionOutcomeStatus.FAILED.name,
@@ -301,6 +587,7 @@ class AceRepository(
                 updatedAt = now,
             )
             ManualOverride.FORCED_CORRECT -> QuestionProgressEntity(
+                examId = examId,
                 questionNumber = questionNumber,
                 everFailed = existing?.everFailed ?: false,
                 currentStatus = QuestionOutcomeStatus.CORRECT.name,
@@ -310,6 +597,7 @@ class AceRepository(
                 updatedAt = now,
             )
             ManualOverride.NONE -> QuestionProgressEntity(
+                examId = examId,
                 questionNumber = questionNumber,
                 everFailed = existing?.everFailed ?: false,
                 currentStatus = existing?.currentStatus ?: QuestionOutcomeStatus.UNSEEN.name,
@@ -324,17 +612,19 @@ class AceRepository(
     }
 
     private suspend fun recordAutomaticOutcome(
+        examId: String,
         questionNumber: Int,
         isCorrect: Boolean,
         now: Long,
     ) {
-        val existing = dao.getProgressForQuestion(questionNumber)
-        val updated = computeAutomaticOutcomeEntity(questionNumber, existing, isCorrect, now)
+        val existing = dao.getProgressForQuestion(examId, questionNumber)
+        val updated = computeAutomaticOutcomeEntity(examId, questionNumber, existing, isCorrect, now)
         dao.upsertProgress(updated)
         pushProgressInBackground(updated)
     }
 
     private fun computeAutomaticOutcomeEntity(
+        examId: String,
         questionNumber: Int,
         existing: QuestionProgressEntity?,
         isCorrect: Boolean,
@@ -352,6 +642,7 @@ class AceRepository(
             else -> QuestionOutcomeStatus.CORRECT.name
         }
         return QuestionProgressEntity(
+            examId = examId,
             questionNumber = questionNumber,
             everFailed = (existing?.everFailed ?: false) || !isCorrect,
             currentStatus = nextStatus,
@@ -366,14 +657,22 @@ class AceRepository(
         question: QuestionItem,
         affectedPart: AffectedTranslationPart,
         userNote: String,
+        examIdOverride: String? = null,
     ) {
+        val examId = examIdOverride ?: _selectedExamId.value ?: DEFAULT_EXAM_ID
         val now = System.currentTimeMillis()
-        val reportId = "tr_${question.number}_${UUID.randomUUID().toString().replace("-", "").take(10)}"
+        val rand = UUID.randomUUID().toString().replace("-", "").take(10)
+        val reportId = if (examId == DEFAULT_EXAM_ID) {
+            "tr_${question.number}_$rand"
+        } else {
+            "tr_${examId}_${question.number}_$rand"
+        }
         val optionsEn = question.choices.joinToString("\n") { "${it.key}: ${it.textEn}" }
         val optionsEs = question.choices.joinToString("\n") { "${it.key}: ${it.textEs}" }
 
         val entity = TranslationReportEntity(
             reportId = reportId,
+            examId = examId,
             questionNumber = question.number,
             affectedPart = affectedPart.name,
             userNote = userNote.trim().take(1000),
@@ -427,12 +726,15 @@ class AceRepository(
     }
 
     suspend fun buildTranslationExportJson(): String {
+        val examId = _selectedExamId.value
         val reports = dao.getAllTranslationReportsOnce()
+            .filter { examId == null || it.examId == examId }
         val array = JSONArray()
         for (report in reports) {
             array.put(
                 JSONObject().apply {
                     put("reportId", report.reportId)
+                    put("examId", report.examId)
                     put("questionNumber", report.questionNumber)
                     put("affectedPart", report.affectedPart)
                     put("status", report.status)
@@ -467,16 +769,19 @@ class AceRepository(
         var pushedCount = 0
         var pulledCount = 0
 
-        // 1. Merge QuestionProgress
-        val localProgress = dao.getAllProgressOnce().associateBy { it.questionNumber }
-        val allQNums = (localProgress.keys + remote.progressByQuestion.keys).distinct()
+        // 1. Merge QuestionProgress keyed by (examId, questionNumber)
+        val localProgress = dao.getAllProgressOnce().associateBy {
+            ProgressKey(it.examId.ifBlank { DEFAULT_EXAM_ID }, it.questionNumber)
+        }
+        val allProgressKeys = (localProgress.keys + remote.progressByKey.keys).distinct()
         val progressToSaveLocally = mutableListOf<QuestionProgressEntity>()
-        for (qNum in allQNums) {
-            val local = localProgress[qNum]
-            val rem = remote.progressByQuestion[qNum]
+        for (key in allProgressKeys) {
+            val local = localProgress[key]
+            val rem = remote.progressByKey[key]
             when {
                 local == null && rem != null -> {
                     progressToSaveLocally += QuestionProgressEntity(
+                        examId = rem.effectiveExamId(),
                         questionNumber = rem.questionNumber.toInt(),
                         everFailed = rem.everFailed,
                         currentStatus = rem.currentStatus,
@@ -493,6 +798,7 @@ class AceRepository(
                 local != null && rem != null -> {
                     if (rem.clientUpdatedAt > local.updatedAt) {
                         progressToSaveLocally += QuestionProgressEntity(
+                            examId = rem.effectiveExamId(),
                             questionNumber = rem.questionNumber.toInt(),
                             everFailed = rem.everFailed,
                             currentStatus = rem.currentStatus,
@@ -523,6 +829,7 @@ class AceRepository(
                 local == null && rem != null -> {
                     sessionsToSaveLocally += TestSessionEntity(
                         sessionId = rem.id,
+                        examId = rem.effectiveExamId(),
                         mode = rem.mode,
                         poolType = rem.poolType,
                         selectionType = rem.selectionType,
@@ -541,9 +848,10 @@ class AceRepository(
                     if (cloudSync.pushTestSession(uid, local).isSuccess) pushedCount++
                 }
                 local != null && rem != null -> {
-                    if (rem.clientUpdatedAt > local.updatedAt) {
+                    if (rem.clientUpdatedAt > local.updatedAt || (rem.completed && !local.completed)) {
                         sessionsToSaveLocally += TestSessionEntity(
                             sessionId = rem.id,
+                            examId = rem.effectiveExamId(),
                             mode = rem.mode,
                             poolType = rem.poolType,
                             selectionType = rem.selectionType,
@@ -578,6 +886,7 @@ class AceRepository(
                 local == null && rem != null -> {
                     reportsToSaveLocally += TranslationReportEntity(
                         reportId = rem.id,
+                        examId = rem.effectiveExamId(),
                         questionNumber = rem.questionNumber.toInt(),
                         affectedPart = rem.affectedPart,
                         userNote = rem.userNote,
@@ -595,9 +904,10 @@ class AceRepository(
                     if (cloudSync.pushTranslationReport(uid, local).isSuccess) pushedCount++
                 }
                 local != null && rem != null -> {
-                    if (rem.clientUpdatedAt > local.updatedAt) {
+                    if (rem.clientUpdatedAt > local.updatedAt || (rem.status == "REVIEWED" && local.status != "REVIEWED")) {
                         reportsToSaveLocally += TranslationReportEntity(
                             reportId = rem.id,
+                            examId = rem.effectiveExamId(),
                             questionNumber = rem.questionNumber.toInt(),
                             affectedPart = rem.affectedPart,
                             userNote = rem.userNote,
@@ -662,6 +972,7 @@ class AceRepository(
         val revealed = cloudSync.decodeIntList(entity.revealedNumbersJson).toSet()
         return DecodedTestSession(
             entity = entity,
+            examId = entity.examId.ifBlank { DEFAULT_EXAM_ID },
             mode = TestMode.entries.firstOrNull { it.name == entity.mode } ?: TestMode.PRACTICE,
             poolType = PoolType.entries.firstOrNull { it.name == entity.poolType } ?: PoolType.ALL,
             selectionType = SelectionType.entries.firstOrNull { it.name == entity.selectionType }
@@ -674,5 +985,11 @@ class AceRepository(
                 ?: DisplayLanguage.EN,
             completed = entity.completed,
         )
+    }
+
+    companion object {
+        const val DEFAULT_EXAM_ID = "ace"
+        private const val PREFS_NAME = "exam_prep_prefs"
+        private const val PREF_SELECTED_EXAM_ID = "selected_exam_id"
     }
 }

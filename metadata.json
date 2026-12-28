@@ -1,6 +1,6 @@
 {
-  "name": "ACE Exam",
-  "description": "Simulador interactivo bilingüe para preparar la certificación Google Associate Cloud Engineer con modos combinables, votos comunitarios y sincronización opcional sin rastreo.",
+  "name": "Exam Prep",
+  "description": "Simulador interactivo multi-examen para preparar certificaciones con modos combinables, votos y comentarios comunitarios bajo demanda y sincronización opcional sin rastreo.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

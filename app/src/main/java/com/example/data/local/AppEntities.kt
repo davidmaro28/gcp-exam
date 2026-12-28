@@ -3,9 +3,13 @@ package com.example.data.local
 import androidx.room.Entity
 import androidx.room.PrimaryKey
 
-@Entity(tableName = "question_progress")
+@Entity(
+    tableName = "question_progress",
+    primaryKeys = ["examId", "questionNumber"],
+)
 data class QuestionProgressEntity(
-    @PrimaryKey val questionNumber: Int,
+    val examId: String = "ace",
+    val questionNumber: Int,
     val everFailed: Boolean,
     val currentStatus: String,
     val manualOverride: String,
@@ -17,6 +21,7 @@ data class QuestionProgressEntity(
 @Entity(tableName = "test_sessions")
 data class TestSessionEntity(
     @PrimaryKey val sessionId: String,
+    val examId: String = "ace",
     val mode: String,
     val poolType: String,
     val selectionType: String,
@@ -33,6 +38,7 @@ data class TestSessionEntity(
 @Entity(tableName = "translation_reports")
 data class TranslationReportEntity(
     @PrimaryKey val reportId: String,
+    val examId: String = "ace",
     val questionNumber: Int,
     val affectedPart: String,
     val userNote: String,
@@ -41,6 +47,21 @@ data class TranslationReportEntity(
     val optionsSnapshotEn: String,
     val optionsSnapshotEs: String,
     val status: String,
+    val createdAt: Long,
+    val updatedAt: Long,
+)
+
+@Entity(tableName = "custom_exams")
+data class CustomExamEntity(
+    @PrimaryKey val examId: String,
+    val shortCode: String,
+    val title: String,
+    val provider: String,
+    val description: String,
+    val primaryLanguage: String,
+    val secondaryLanguage: String?,
+    val hasEsTranslation: Boolean,
+    val hasCommentsFile: Boolean,
     val createdAt: Long,
     val updatedAt: Long,
 )
