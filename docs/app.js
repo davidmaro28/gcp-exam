@@ -2177,11 +2177,6 @@ function renderExamsHubScreen() {
               : ''}
           </div>
 
-          <div class="notice-box tertiary">
-            <span style="flex-shrink:0;">${ICONS.info}</span>
-            <span>Aviso: si actualizas archivos ya existentes sin enviar PR, se guardarán únicamente en local (este navegador).</span>
-          </div>
-
           <div style="display:flex;flex-direction:column;gap:8px;">
             <button type="button" class="btn btn-primary btn-full" data-action="select-exam" data-exam-id="${escapeHtml(entry.id)}">
               <span>${isDefault ? 'Continuar examen' : 'Abrir examen'}</span>
@@ -2329,10 +2324,6 @@ function renderHomeScreen() {
               : `Sin comentarios cargados todavía para este examen.${hasQuestionOverrideHome ? ' Preguntas locales activas.' : ''}`}
           </div>
         </div>
-      </div>
-      <div class="notice-box tertiary">
-        <span style="flex-shrink:0;">${ICONS.info}</span>
-        <span>Aviso: Si actualizas preguntas o comentarios existentes sin enviar PR, se guardarán únicamente en local en este navegador.</span>
       </div>
       <div style="display:flex;flex-direction:column;gap:8px;">
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
