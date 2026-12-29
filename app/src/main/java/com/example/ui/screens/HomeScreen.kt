@@ -98,7 +98,9 @@ fun HomeScreen(
     onOpenTranslationRegistry: () -> Unit,
     onOpenSyncSheet: () -> Unit,
     onImportComments: (
-        uri: Uri,
+        questionsEnUri: Uri?,
+        questionsEsUri: Uri?,
+        commentsUri: Uri?,
         sendPr: Boolean,
         branchName: String,
         token: String,
@@ -403,11 +405,12 @@ fun HomeScreen(
                             }
                         }
 
-                        // 5. Community comments.json loader card
+                        // 5. Community comments & questions updater card
                         item {
                             CommentsFileStatusCard(
                                 loadedQuestionCount = uiState.loadedCommentsQuestionCount,
                                 hasImportedOverride = uiState.hasImportedCommentsOverride,
+                                hasLocalQuestionOverrides = uiState.hasLocalQuestionOverrides,
                                 onImportComments = {
                                     onResetPrSubmissionState()
                                     showImportCommentsDialog = true
@@ -448,15 +451,15 @@ fun HomeScreen(
             defaultBranchSeed = defaultBranchSeed,
             alreadyHasComments = uiState.loadedCommentsQuestionCount > 0,
             existingWarningDetail = if (uiState.loadedCommentsQuestionCount > 0) {
-                "Este examen ya tiene comentarios cargados (${uiState.loadedCommentsQuestionCount} preguntas). " +
-                    "Si los añades sin enviar PR se guardarán únicamente en local en este dispositivo."
+                "Este examen ya tiene archivos y comentarios cargados (${uiState.loadedCommentsQuestionCount} preg.). " +
+                    "Si los actualizas sin enviar PR se guardarán únicamente en local en este dispositivo."
             } else {
-                null
+                "Si actualizas preguntas o comentarios sin enviar PR, se guardarán únicamente en local en este dispositivo."
             },
             prSubmissionState = uiState.prSubmissionState,
             isBusy = uiState.prSubmissionState is PrSubmissionState.Submitting,
-            onSubmit = { uri, sendPr, branchName, token ->
-                onImportComments(uri, sendPr, branchName, token) {
+            onSubmit = { enUri, esUri, cUri, sendPr, branchName, token ->
+                onImportComments(enUri, esUri, cUri, sendPr, branchName, token) {
                     showImportCommentsDialog = false
                 }
             },
@@ -719,10 +722,12 @@ private fun ModeLaunchCard(
 private fun CommentsFileStatusCard(
     loadedQuestionCount: Int,
     hasImportedOverride: Boolean,
+    hasLocalQuestionOverrides: Boolean,
     onImportComments: () -> Unit,
     onClearLocalComments: () -> Unit,
     onSwitchExam: () -> Unit,
 ) {
+    val hasAnyLocalOverride = hasImportedOverride || hasLocalQuestionOverrides
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.medium,
@@ -746,15 +751,17 @@ private fun CommentsFileStatusCard(
                 )
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Comentarios de comunidad (comments.json)",
+                        text = "Preguntas y comentarios (JSON)",
                         style = MaterialTheme.typography.titleSmall,
                     )
                     Text(
                         text = if (loadedQuestionCount > 0) {
                             val source = if (hasImportedOverride) "incluidos + locales" else "archivo incluido"
-                            "$loadedQuestionCount pregunta(s) con comentarios cargados ($source). Se muestran bajo demanda tras responder."
+                            val extra = if (hasLocalQuestionOverrides) " Preguntas locales activas." else ""
+                            "$loadedQuestionCount pregunta(s) con comentarios ($source).$extra Se muestran bajo demanda tras responder."
                         } else {
-                            "Sin archivo comments.json cargado todavía para este examen."
+                            val extra = if (hasLocalQuestionOverrides) " Preguntas locales activas." else ""
+                            "Sin archivo comments.json cargado todavía para este examen.$extra"
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -762,29 +769,27 @@ private fun CommentsFileStatusCard(
                 }
             }
 
-            if (loadedQuestionCount > 0) {
-                Surface(
-                    shape = MaterialTheme.shapes.small,
-                    color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.55f),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.35f)),
+            Surface(
+                shape = MaterialTheme.shapes.small,
+                color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.55f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.35f)),
+            ) {
+                Row(
+                    modifier = Modifier.padding(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.Top,
                 ) {
-                    Row(
-                        modifier = Modifier.padding(10.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.Top,
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.WarningAmber,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.tertiary,
-                            modifier = Modifier.size(16.dp),
-                        )
-                        Text(
-                            text = "Aviso: Ya existen comentarios. Si añades otro JSON sin enviar PR, se guardará únicamente de forma local en este dispositivo.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onTertiaryContainer,
-                        )
-                    }
+                    Icon(
+                        imageVector = Icons.Outlined.WarningAmber,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.tertiary,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Text(
+                        text = "Aviso: Si actualizas preguntas o comentarios existentes sin enviar PR, se guardarán únicamente en local en este dispositivo.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onTertiaryContainer,
+                    )
                 }
             }
 
@@ -806,7 +811,7 @@ private fun CommentsFileStatusCard(
                             modifier = Modifier.size(16.dp),
                         )
                         Spacer(Modifier.width(6.dp))
-                        Text("Añadir comentarios (JSON)")
+                        Text("Actualizar preguntas y/o comentarios")
                     }
                     OutlinedButton(
                         onClick = onSwitchExam,
@@ -823,7 +828,7 @@ private fun CommentsFileStatusCard(
                         Text("Exámenes")
                     }
                 }
-                if (hasImportedOverride) {
+                if (hasAnyLocalOverride) {
                     TextButton(
                         onClick = onClearLocalComments,
                         modifier = Modifier
@@ -831,7 +836,7 @@ private fun CommentsFileStatusCard(
                             .heightIn(min = 48.dp)
                             .testTag("home_clear_local_comments_button"),
                     ) {
-                        Text("Quitar comentarios locales")
+                        Text(if (hasLocalQuestionOverrides) "Quitar cambios locales" else "Quitar comentarios locales")
                     }
                 }
             }

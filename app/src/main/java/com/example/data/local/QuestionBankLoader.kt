@@ -47,7 +47,11 @@ class QuestionBankLoader(private val context: Context) {
         val adapter = moshi.adapter<List<ExamCatalogEntry>>(type)
         val json = context.assets.open("exams/catalog.json").bufferedReader().use { it.readText() }
         adapter.fromJson(json).orEmpty().map { entry ->
-            entry.copy(hasImportedCommentsOverride = existingImportedCommentsFile(entry.id) != null)
+            entry.copy(
+                hasImportedCommentsOverride = existingImportedCommentsFile(entry.id) != null,
+                hasLocalQuestionsOverride = hasLocalQuestionsFile(entry.id),
+                hasLocalQuestionsEsOverride = hasLocalQuestionsEsFile(entry.id),
+            )
         }
     }
 
@@ -56,6 +60,10 @@ class QuestionBankLoader(private val context: Context) {
         val esType = Types.newParameterizedType(List::class.java, RawQuestionEs::class.java)
         val enAdapter = moshi.adapter<List<RawQuestionEn>>(enType)
         val esAdapter = moshi.adapter<List<RawQuestionEs>>(esType)
+
+        if (!entry.isCustom) {
+            cleanupMatchingLocalQuestions(entry)
+        }
 
         val enJson = readPrimaryQuestionsJson(entry)
         val esJson = readSecondaryQuestionsJson(entry)
@@ -95,8 +103,14 @@ class QuestionBankLoader(private val context: Context) {
         mergedComments.putAll(localMap)
 
         val hasLocalOverride = localFile != null && localMap.isNotEmpty()
+        val hasLocalEn = !entry.isCustom && hasLocalQuestionsFile(entry.id)
+        val hasLocalEs = !entry.isCustom && hasLocalQuestionsEsFile(entry.id)
         LoadedExamData(
-            entry = entry.copy(hasImportedCommentsOverride = hasLocalOverride),
+            entry = entry.copy(
+                hasImportedCommentsOverride = hasLocalOverride,
+                hasLocalQuestionsOverride = hasLocalEn,
+                hasLocalQuestionsEsOverride = hasLocalEs,
+            ),
             bank = bank,
             commentsByQuestion = mergedComments,
             hasImportedCommentsOverride = hasLocalOverride,
@@ -128,10 +142,94 @@ class QuestionBankLoader(private val context: Context) {
             parsed
         }
 
+    suspend fun saveImportedExamUpdates(
+        entry: ExamCatalogEntry,
+        questionsEnUri: Uri?,
+        questionsEsUri: Uri?,
+        commentsUri: Uri?,
+    ): Triple<Boolean, Boolean, Int> = withContext(Dispatchers.IO) {
+        require(questionsEnUri != null || questionsEsUri != null || commentsUri != null) {
+            "Selecciona al menos un archivo JSON para actualizar."
+        }
+
+        val enType = Types.newParameterizedType(List::class.java, RawQuestionEn::class.java)
+        val esType = Types.newParameterizedType(List::class.java, RawQuestionEs::class.java)
+        val enAdapter = moshi.adapter<List<RawQuestionEn>>(enType)
+        val esAdapter = moshi.adapter<List<RawQuestionEs>>(esType)
+
+        val enText = questionsEnUri?.let { readUriText(it) }
+        val rawEnNew = if (enText != null) {
+            val parsed = enAdapter.fromJson(enText).orEmpty()
+            require(parsed.isNotEmpty()) {
+                "El archivo questions_en.json está vacío o no tiene el formato esperado."
+            }
+            parsed
+        } else {
+            null
+        }
+
+        val esText = questionsEsUri?.let { readUriText(it) }
+        val rawEsNew = if (esText != null) {
+            val parsed = esAdapter.fromJson(esText).orEmpty()
+            require(parsed.isNotEmpty()) {
+                "El archivo questions_es.json está vacío o no tiene el formato esperado."
+            }
+            parsed
+        } else {
+            null
+        }
+
+        if (rawEnNew != null || rawEsNew != null) {
+            val effectiveRawEn = rawEnNew ?: enAdapter.fromJson(readPrimaryQuestionsJson(entry)).orEmpty()
+            val effectiveRawEs = rawEsNew ?: readSecondaryQuestionsJson(entry)?.let { esAdapter.fromJson(it) }.orEmpty()
+            val bank = QuestionEvaluation.buildQuestionBank(
+                rawEn = effectiveRawEn,
+                rawEs = effectiveRawEs,
+                examId = entry.id,
+            )
+            require(bank.eligibleQuestions.isNotEmpty()) {
+                "No hay preguntas válidas elegibles en el archivo seleccionado."
+            }
+        }
+
+        var commentsCount = 0
+        val commentsText = commentsUri?.let { readUriText(it) }
+        if (commentsText != null) {
+            val parsedComments = QuestionEvaluation.parseCommentsJson(commentsText)
+            require(parsedComments.isNotEmpty()) {
+                "El archivo comments.json no tiene comentarios válidos."
+            }
+            commentsCount = parsedComments.size
+        }
+
+        val dir = examImportDir(entry.id).apply { mkdirs() }
+        if (enText != null) {
+            File(dir, "questions.json").writeText(enText)
+        }
+        if (esText != null) {
+            File(dir, "questions_es.json").writeText(esText)
+        }
+        if (commentsText != null) {
+            File(dir, "comments.json").writeText(commentsText)
+            val legacyTxt = File(dir, "comments.txt")
+            if (legacyTxt.exists()) legacyTxt.delete()
+        }
+
+        Triple(enText != null, esText != null, commentsCount)
+    }
+
     suspend fun clearImportedComments(examId: String) = withContext(Dispatchers.IO) {
         val dir = examImportDir(examId)
         File(dir, "comments.json").takeIf { it.exists() }?.delete()
         File(dir, "comments.txt").takeIf { it.exists() }?.delete()
+    }
+
+    suspend fun clearLocalOverrides(examId: String, isCustom: Boolean) = withContext(Dispatchers.IO) {
+        clearImportedComments(examId)
+        if (!isCustom) {
+            importedQuestionsFile(examId).takeIf { it.exists() }?.delete()
+            importedQuestionsEsFile(examId).takeIf { it.exists() }?.delete()
+        }
     }
 
     suspend fun saveImportedExamFiles(
@@ -197,23 +295,53 @@ class QuestionBankLoader(private val context: Context) {
     }
 
     private fun readPrimaryQuestionsJson(entry: ExamCatalogEntry): String {
-        if (entry.isCustom) {
-            val file = importedQuestionsFile(entry.id)
-            if (file.exists()) return file.readText()
+        val localFile = importedQuestionsFile(entry.id)
+        if (localFile.exists()) {
+            return localFile.readText()
         }
         return context.assets.open(entry.questionsPath).bufferedReader().use { it.readText() }
     }
 
     private fun readSecondaryQuestionsJson(entry: ExamCatalogEntry): String? {
-        if (entry.isCustom) {
-            val file = importedQuestionsEsFile(entry.id)
-            return if (file.exists()) file.readText() else null
+        val localFile = importedQuestionsEsFile(entry.id)
+        if (localFile.exists()) {
+            return localFile.readText()
         }
         val esPath = entry.questionsEsPath ?: return null
         return runCatching {
             context.assets.open(esPath).bufferedReader().use { it.readText() }
         }.getOrNull()
     }
+
+    fun cleanupMatchingLocalQuestions(entry: ExamCatalogEntry): Boolean {
+        if (entry.isCustom) return false
+        var changed = false
+        val localEn = importedQuestionsFile(entry.id)
+        if (localEn.exists() && entry.questionsPath.isNotBlank()) {
+            val bundledEn = runCatching {
+                context.assets.open(entry.questionsPath).bufferedReader().use { it.readText() }
+            }.getOrNull()
+            if (bundledEn != null && bundledEn.trim() == runCatching { localEn.readText().trim() }.getOrNull()) {
+                localEn.delete()
+                changed = true
+            }
+        }
+        val localEs = importedQuestionsEsFile(entry.id)
+        if (localEs.exists() && !entry.questionsEsPath.isNullOrBlank()) {
+            val bundledEs = runCatching {
+                context.assets.open(entry.questionsEsPath).bufferedReader().use { it.readText() }
+            }.getOrNull()
+            if (bundledEs != null && bundledEs.trim() == runCatching { localEs.readText().trim() }.getOrNull()) {
+                localEs.delete()
+                changed = true
+            }
+        }
+        return changed
+    }
+
+    fun hasLocalQuestionsFile(examId: String): Boolean = importedQuestionsFile(examId).exists()
+
+    fun hasLocalQuestionsEsFile(examId: String): Boolean = importedQuestionsEsFile(examId).exists()
 
     fun hasLocalCommentsFile(examId: String): Boolean = existingImportedCommentsFile(examId) != null
 

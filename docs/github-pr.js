@@ -1,21 +1,126 @@
 const FIXED_TARGET_REPO_SLUG = 'davidmaro28/gcp-exam';
 const FIXED_TARGET_REPO_NAME = 'gcp-exam';
 
-export function sanitizeBranchName(raw) {
+const KNOWN_BRANCH_PREFIXES = [
+  'eng-asks&comments',
+  'spa-asks&comments',
+  'comments',
+  'asks',
+  'eng-asks',
+  'spa-asks',
+];
+
+function sanitizeBranchSlug(raw, fallback = 'nuevo-examen') {
   const normalized = String(raw || '')
     .trim()
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase()
-    .replace(/[\s./]+/g, '-')
-    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/[\s._/]+/g, '-')
+    .replace(/[^a-z0-9-]+/g, '-')
     .replace(/-{2,}/g, '-')
-    .replace(/^[-_]+|[-_]+$/g, '')
-    .slice(0, 45);
-  return normalized || 'nuevo-examen';
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 50)
+    .replace(/-+$/g, '');
+  return normalized || fallback;
 }
 
-export function mergeCatalogJson(existingCatalogJson, entry, isWeb) {
+export function sanitizeBranchName(raw) {
+  const trimmed = String(raw || '').trim();
+  const lower = trimmed.toLowerCase();
+  for (const prefix of KNOWN_BRANCH_PREFIXES) {
+    if (lower.startsWith(`${prefix}/`)) {
+      const rest = trimmed.slice(prefix.length + 1);
+      return `${prefix}/${sanitizeBranchSlug(rest, 'examen')}`;
+    }
+  }
+  return sanitizeBranchSlug(trimmed, 'nuevo-examen');
+}
+
+export function resolveUpdateBranchPrefix({
+  includeQuestionsEn = false,
+  includeQuestionsEs = false,
+  includeComments = false,
+} = {}) {
+  const e = Boolean(includeQuestionsEn);
+  const s = Boolean(includeQuestionsEs);
+  const c = Boolean(includeComments);
+  if (e && s && c) return '';
+  if (!e && !s && c) return 'comments';
+  if (e && s && !c) return 'asks';
+  if (e && !s && !c) return 'eng-asks';
+  if (!e && s && !c) return 'spa-asks';
+  if (e && !s && c) return 'eng-asks&comments';
+  if (!e && s && c) return 'spa-asks&comments';
+  return 'comments';
+}
+
+export function buildExamBranchName(
+  examTitleOrId,
+  {
+    commentsOnly = false,
+    includeQuestionsEn = null,
+    includeQuestionsEs = null,
+    includeComments = null,
+  } = {}
+) {
+  const hasExplicitFlags =
+    includeQuestionsEn !== null ||
+    includeQuestionsEs !== null ||
+    includeComments !== null;
+
+  if (hasExplicitFlags) {
+    const prefix = resolveUpdateBranchPrefix({
+      includeQuestionsEn: Boolean(includeQuestionsEn),
+      includeQuestionsEs: Boolean(includeQuestionsEs),
+      includeComments: Boolean(includeComments),
+    });
+    const slug = sanitizeBranchSlug(examTitleOrId, prefix ? 'examen' : 'nuevo-examen');
+    return prefix ? `${prefix}/${slug}` : slug;
+  }
+
+  const slug = sanitizeBranchSlug(examTitleOrId, commentsOnly ? 'examen' : 'nuevo-examen');
+  return commentsOnly ? `comments/${slug}` : slug;
+}
+
+export function appendSequentialBranchSuffix(baseBranch, sequenceNumber) {
+  if (!sequenceNumber || sequenceNumber <= 1) return baseBranch;
+  const suffix = `-${sequenceNumber}`;
+  const slashIdx = baseBranch.indexOf('/');
+  if (slashIdx > 0) {
+    const prefix = baseBranch.slice(0, slashIdx);
+    const slug = baseBranch.slice(slashIdx + 1).slice(0, 48).replace(/-+$/g, '');
+    return `${prefix}/${slug || 'examen'}${suffix}`;
+  }
+  const slug = baseBranch.slice(0, 48).replace(/-+$/g, '');
+  return `${slug || 'nuevo-examen'}${suffix}`;
+}
+
+export function resolveNextSequentialBranch(desiredBranch, existingBranches = []) {
+  const cleanDesired = sanitizeBranchName(desiredBranch);
+  const existingSet = new Set(
+    Array.from(existingBranches || [], (b) => String(b || '').trim().toLowerCase()).filter(Boolean)
+  );
+  if (!existingSet.has(cleanDesired.toLowerCase())) {
+    return cleanDesired;
+  }
+  let seq = 2;
+  while (seq <= 999) {
+    const candidate = appendSequentialBranchSuffix(cleanDesired, seq);
+    if (!existingSet.has(candidate.toLowerCase())) {
+      return candidate;
+    }
+    seq++;
+  }
+  return appendSequentialBranchSuffix(cleanDesired, Date.now() % 100000);
+}
+
+export function mergeCatalogJson(
+  existingCatalogJson,
+  entry,
+  isWeb,
+  { includeEs = false, includeComments = false } = {}
+) {
   let list = [];
   try {
     const trimmed = String(existingCatalogJson || '').trim();
@@ -27,18 +132,31 @@ export function mergeCatalogJson(existingCatalogJson, entry, isWeb) {
     list = [];
   }
 
+  const existing = list.find((item) => item.id === entry.id) || null;
   const prefix = isWeb ? `./exams/${entry.id}` : `exams/${entry.id}`;
-  const hasEs = Boolean(entry.questionsEsPath || entry.secondaryLanguage);
-  const hasComments = Boolean(entry.commentsPath || entry.hasCommentsFile || entry.hasImportedCommentsOverride);
+  const hasEs = Boolean(
+    includeEs ||
+    existing?.questionsEsPath ||
+    existing?.secondaryLanguage ||
+    entry.questionsEsPath ||
+    entry.secondaryLanguage
+  );
+  const hasComments = Boolean(
+    includeComments ||
+    existing?.commentsPath ||
+    entry.commentsPath ||
+    entry.hasCommentsFile ||
+    entry.hasImportedCommentsOverride
+  );
 
   const newItem = {
     id: entry.id,
-    shortCode: entry.shortCode || entry.id.toUpperCase(),
-    title: entry.title,
-    provider: entry.provider || 'Comunidad',
-    description: entry.description || '',
-    primaryLanguage: entry.primaryLanguage || 'EN',
-    secondaryLanguage: hasEs ? entry.secondaryLanguage || 'ES' : null,
+    shortCode: entry.shortCode || existing?.shortCode || entry.id.toUpperCase(),
+    title: entry.title || existing?.title || entry.id,
+    provider: entry.provider || existing?.provider || 'Comunidad',
+    description: entry.description || existing?.description || '',
+    primaryLanguage: entry.primaryLanguage || existing?.primaryLanguage || 'EN',
+    secondaryLanguage: hasEs ? entry.secondaryLanguage || existing?.secondaryLanguage || 'ES' : null,
     questionsPath: `${prefix}/questions_en.json`,
     questionsEsPath: hasEs ? `${prefix}/questions_es.json` : null,
     commentsPath: hasComments ? `${prefix}/comments.json` : null,
@@ -168,23 +286,33 @@ export function buildZipBlob(entries) {
   return new Blob([buildZipBytes(entries)], { type: 'application/zip' });
 }
 
-export function buildPrBundleEntries({ entry, files, branchName, bundledCatalogText }) {
+export function buildPrBundleEntries({
+  entry,
+  files,
+  branchName,
+  bundledCatalogText,
+  includeEn = Boolean(files?.questionsJson),
+  includeEs = Boolean(files?.questionsEsJson),
+  includeComments = Boolean(files?.commentsJson),
+}) {
   const cleanBranch = sanitizeBranchName(branchName || entry.title || entry.id);
-  const mergedWebCatalog = mergeCatalogJson(bundledCatalogText, entry, true);
-  const mergedAndroidCatalog = mergeCatalogJson(bundledCatalogText, entry, false);
+  const mergedWebCatalog = mergeCatalogJson(bundledCatalogText, entry, true, { includeEs, includeComments });
+  const mergedAndroidCatalog = mergeCatalogJson(bundledCatalogText, entry, false, { includeEs, includeComments });
 
-  const zipEntries = [
-    { path: `docs/exams/${entry.id}/questions_en.json`, content: files.questionsJson },
-    { path: `app/src/main/assets/exams/${entry.id}/questions_en.json`, content: files.questionsJson },
-  ];
-
-  if (files.questionsEsJson) {
+  const zipEntries = [];
+  if (includeEn && files?.questionsJson) {
+    zipEntries.push(
+      { path: `docs/exams/${entry.id}/questions_en.json`, content: files.questionsJson },
+      { path: `app/src/main/assets/exams/${entry.id}/questions_en.json`, content: files.questionsJson }
+    );
+  }
+  if (includeEs && files?.questionsEsJson) {
     zipEntries.push(
       { path: `docs/exams/${entry.id}/questions_es.json`, content: files.questionsEsJson },
       { path: `app/src/main/assets/exams/${entry.id}/questions_es.json`, content: files.questionsEsJson }
     );
   }
-  if (files.commentsJson) {
+  if (includeComments && files?.commentsJson) {
     zipEntries.push(
       { path: `docs/exams/${entry.id}/comments.json`, content: files.commentsJson },
       { path: `app/src/main/assets/exams/${entry.id}/comments.json`, content: files.commentsJson }
@@ -205,7 +333,7 @@ export function buildPrBundleEntries({ entry, files, branchName, bundledCatalogT
         `git checkout -b ${cleanBranch}`,
         '# Copia las carpetas docs/ y app/ de este ZIP en la raíz del repositorio',
         'git add docs/exams app/src/main/assets/exams',
-        `git commit -m "feat(exam): añadir examen ${entry.title}"`,
+        `git commit -m "feat(exam): actualizar ${entry.title}"`,
         `git push -u origin ${cleanBranch}`,
         '```',
         '',
@@ -278,9 +406,16 @@ async function fetchRepoFileTextOrNull(fullSlug, path, ref, token) {
   }
 }
 
+function encodeRefPath(branchName) {
+  return String(branchName || '')
+    .split('/')
+    .map((seg) => encodeURIComponent(seg))
+    .join('/');
+}
+
 async function resolveBaseBranch(fullSlug, preferred, repoDefault, token) {
   try {
-    await githubRequest('GET', `/repos/${fullSlug}/git/ref/heads/${encodeURIComponent(preferred)}`, token);
+    await githubRequest('GET', `/repos/${fullSlug}/branches/${encodeRefPath(preferred)}`, token);
     return preferred;
   } catch {
     return repoDefault || 'main';
@@ -295,28 +430,65 @@ async function createBlob(fullSlug, text, token) {
   return obj.sha;
 }
 
-async function createUniqueBranchRef(fullSlug, desiredBranch, commitSha, token) {
-  let candidate = desiredBranch;
-  for (let attempt = 1; attempt <= 6; attempt++) {
-    let exists = false;
-    try {
-      await githubRequest('GET', `/repos/${fullSlug}/git/ref/heads/${encodeURIComponent(candidate)}`, token);
-      exists = true;
-    } catch {
-      exists = false;
+async function fetchMatchingBranchNames(fullSlug, desiredBranch, token) {
+  const found = new Set();
+  try {
+    const refs = await githubRequest(
+      'GET',
+      `/repos/${fullSlug}/git/matching-refs/heads/${encodeRefPath(desiredBranch)}`,
+      token
+    );
+    const list = Array.isArray(refs) ? refs : refs?.ref ? [refs] : [];
+    for (const item of list) {
+      const refStr = String(item?.ref || '');
+      if (refStr.startsWith('refs/heads/')) {
+        found.add(refStr.slice('refs/heads/'.length));
+      }
     }
-    if (!exists) {
-      await githubRequest('POST', `/repos/${fullSlug}/git/refs`, token, {
+  } catch {
+    // fallback to exact branch lookup below
+  }
+  return found;
+}
+
+async function doesExactBranchExist(fullSlug, candidate, token) {
+  try {
+    await githubRequest('GET', `/repos/${fullSlug}/branches/${encodeRefPath(candidate)}`, token);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function createUniqueBranchRef(pushRepoSlug, desiredBranch, commitSha, token, upstreamSlug = FIXED_TARGET_REPO_SLUG) {
+  const existingSet = await fetchMatchingBranchNames(pushRepoSlug, desiredBranch, token);
+  if (upstreamSlug && upstreamSlug !== pushRepoSlug) {
+    const upstreamRefs = await fetchMatchingBranchNames(upstreamSlug, desiredBranch, token);
+    for (const name of upstreamRefs) existingSet.add(name);
+  }
+
+  let candidate = resolveNextSequentialBranch(desiredBranch, existingSet);
+  let attempt = 2;
+  while (attempt <= 30) {
+    const existsInPush = await doesExactBranchExist(pushRepoSlug, candidate, token);
+    const existsInUpstream =
+      !existsInPush && upstreamSlug && upstreamSlug !== pushRepoSlug
+        ? await doesExactBranchExist(upstreamSlug, candidate, token)
+        : false;
+    if (!existsInPush && !existsInUpstream) {
+      await githubRequest('POST', `/repos/${pushRepoSlug}/git/refs`, token, {
         ref: `refs/heads/${candidate}`,
         sha: commitSha,
       });
       return candidate;
     }
-    candidate = `${desiredBranch.slice(0, 36)}-${attempt + 1}`;
+    existingSet.add(candidate);
+    candidate = resolveNextSequentialBranch(desiredBranch, existingSet);
+    attempt++;
   }
 
-  const fallback = `${desiredBranch.slice(0, 30)}-${String(Date.now()).slice(-5)}`;
-  await githubRequest('POST', `/repos/${fullSlug}/git/refs`, token, {
+  const fallback = appendSequentialBranchSuffix(sanitizeBranchName(desiredBranch), Number(String(Date.now()).slice(-5)));
+  await githubRequest('POST', `/repos/${pushRepoSlug}/git/refs`, token, {
     ref: `refs/heads/${fallback}`,
     sha: commitSha,
   });
@@ -331,6 +503,11 @@ export async function submitExamPullRequest({
   entry,
   files,
   branchNameInput,
+  isCommentsOnly = false,
+  isNewExam = false,
+  includeEn = Boolean(files?.questionsJson),
+  includeEs = Boolean(files?.questionsEsJson),
+  includeComments = Boolean(files?.commentsJson),
   githubToken,
   targetBaseBranch = 'main',
   onStatus = () => {},
@@ -340,7 +517,23 @@ export async function submitExamPullRequest({
     throw new Error('Introduce tu token personal de GitHub para crear la rama y abrir la PR.');
   }
 
-  const desiredBranch = sanitizeBranchName(branchNameInput || entry.title || entry.id);
+  const effectiveEn = Boolean(includeEn && files?.questionsJson);
+  const effectiveEs = Boolean(includeEs && files?.questionsEsJson);
+  const effectiveComments = Boolean(includeComments && files?.commentsJson);
+  if (!effectiveEn && !effectiveEs && !effectiveComments) {
+    throw new Error('No hay archivos seleccionados para incluir en la Pull Request.');
+  }
+
+  const desiredBranch = branchNameInput
+    ? sanitizeBranchName(branchNameInput)
+    : isNewExam
+      ? buildExamBranchName(entry.title || entry.id, { commentsOnly: false })
+      : buildExamBranchName(entry.title || entry.id, {
+          commentsOnly: isCommentsOnly,
+          includeQuestionsEn: effectiveEn,
+          includeQuestionsEs: effectiveEs,
+          includeComments: effectiveComments,
+        });
 
   onStatus('Verificando usuario y permisos de GitHub…');
   const userObj = await githubRequest('GET', '/user', cleanToken);
@@ -349,16 +542,17 @@ export async function submitExamPullRequest({
 
   const repoObj = await githubRequest('GET', `/repos/${FIXED_TARGET_REPO_SLUG}`, cleanToken);
   const hasPushAccess = repoObj?.permissions?.push === true;
+  const repoDefaultBranch = repoObj?.default_branch || 'main';
   const baseBranch = await resolveBaseBranch(
     FIXED_TARGET_REPO_SLUG,
     targetBaseBranch,
-    repoObj?.default_branch || 'main',
+    repoDefaultBranch,
     cleanToken
   );
 
   const upstreamRef = await githubRequest(
     'GET',
-    `/repos/${FIXED_TARGET_REPO_SLUG}/git/ref/heads/${encodeURIComponent(baseBranch)}`,
+    `/repos/${FIXED_TARGET_REPO_SLUG}/git/ref/heads/${encodeRefPath(baseBranch)}`,
     cleanToken
   );
   const baseCommitSha = upstreamRef.object.sha;
@@ -387,7 +581,7 @@ export async function submitExamPullRequest({
       try {
         const refAttempt = await githubRequest(
           'GET',
-          `/repos/${pushRepoSlug}/git/ref/heads/${encodeURIComponent(baseBranch)}`,
+          `/repos/${pushRepoSlug}/git/ref/heads/${encodeRefPath(baseBranch)}`,
           cleanToken
         );
         const forkSha = refAttempt.object.sha;
@@ -405,7 +599,7 @@ export async function submitExamPullRequest({
     }
   }
 
-  onStatus('Actualizando catalog.json y subiendo archivos del examen…');
+  onStatus('Actualizando catalog.json y subiendo archivos seleccionados…');
   const upstreamWebCatalog = await fetchRepoFileTextOrNull(
     FIXED_TARGET_REPO_SLUG,
     'docs/exams/catalog.json',
@@ -419,86 +613,102 @@ export async function submitExamPullRequest({
     cleanToken
   );
 
-  const updatedWebCatalog = mergeCatalogJson(upstreamWebCatalog, entry, true);
-  const updatedAndroidCatalog = mergeCatalogJson(upstreamAndroidCatalog, entry, false);
+  const updatedWebCatalog = mergeCatalogJson(upstreamWebCatalog, entry, true, {
+    includeEs: effectiveEs,
+    includeComments: effectiveComments,
+  });
+  const updatedAndroidCatalog = mergeCatalogJson(upstreamAndroidCatalog, entry, false, {
+    includeEs: effectiveEs,
+    includeComments: effectiveComments,
+  });
 
-  const questionsBlobSha = await createBlob(pushRepoSlug, files.questionsJson, cleanToken);
-  const questionsEsBlobSha = files.questionsEsJson
-    ? await createBlob(pushRepoSlug, files.questionsEsJson, cleanToken)
-    : null;
-  const commentsBlobSha = files.commentsJson
-    ? await createBlob(pushRepoSlug, files.commentsJson, cleanToken)
-    : null;
-  const webCatalogBlobSha = await createBlob(pushRepoSlug, updatedWebCatalog, cleanToken);
-  const androidCatalogBlobSha = await createBlob(pushRepoSlug, updatedAndroidCatalog, cleanToken);
-
-  const tree = [
-    { path: `docs/exams/${entry.id}/questions_en.json`, mode: '100644', type: 'blob', sha: questionsBlobSha },
-    {
-      path: `app/src/main/assets/exams/${entry.id}/questions_en.json`,
-      mode: '100644',
-      type: 'blob',
-      sha: questionsBlobSha,
-    },
-  ];
-  if (questionsEsBlobSha) {
+  const tree = [];
+  if (effectiveEn) {
+    const questionsBlobSha = await createBlob(pushRepoSlug, files.questionsJson, cleanToken);
+    tree.push(
+      { path: `docs/exams/${entry.id}/questions_en.json`, mode: '100644', type: 'blob', sha: questionsBlobSha },
+      { path: `app/src/main/assets/exams/${entry.id}/questions_en.json`, mode: '100644', type: 'blob', sha: questionsBlobSha }
+    );
+  }
+  if (effectiveEs) {
+    const questionsEsBlobSha = await createBlob(pushRepoSlug, files.questionsEsJson, cleanToken);
     tree.push(
       { path: `docs/exams/${entry.id}/questions_es.json`, mode: '100644', type: 'blob', sha: questionsEsBlobSha },
-      {
-        path: `app/src/main/assets/exams/${entry.id}/questions_es.json`,
-        mode: '100644',
-        type: 'blob',
-        sha: questionsEsBlobSha,
-      }
+      { path: `app/src/main/assets/exams/${entry.id}/questions_es.json`, mode: '100644', type: 'blob', sha: questionsEsBlobSha }
     );
   }
-  if (commentsBlobSha) {
+  if (effectiveComments) {
+    const commentsBlobSha = await createBlob(pushRepoSlug, files.commentsJson, cleanToken);
     tree.push(
       { path: `docs/exams/${entry.id}/comments.json`, mode: '100644', type: 'blob', sha: commentsBlobSha },
-      {
-        path: `app/src/main/assets/exams/${entry.id}/comments.json`,
-        mode: '100644',
-        type: 'blob',
-        sha: commentsBlobSha,
-      }
+      { path: `app/src/main/assets/exams/${entry.id}/comments.json`, mode: '100644', type: 'blob', sha: commentsBlobSha }
     );
   }
-  tree.push(
-    { path: 'docs/exams/catalog.json', mode: '100644', type: 'blob', sha: webCatalogBlobSha },
-    { path: 'app/src/main/assets/exams/catalog.json', mode: '100644', type: 'blob', sha: androidCatalogBlobSha }
-  );
+
+  if (upstreamWebCatalog !== updatedWebCatalog) {
+    const webCatalogBlobSha = await createBlob(pushRepoSlug, updatedWebCatalog, cleanToken);
+    tree.push({ path: 'docs/exams/catalog.json', mode: '100644', type: 'blob', sha: webCatalogBlobSha });
+  }
+  if (upstreamAndroidCatalog !== updatedAndroidCatalog) {
+    const androidCatalogBlobSha = await createBlob(pushRepoSlug, updatedAndroidCatalog, cleanToken);
+    tree.push({ path: 'app/src/main/assets/exams/catalog.json', mode: '100644', type: 'blob', sha: androidCatalogBlobSha });
+  }
 
   const treeObj = await githubRequest('POST', `/repos/${pushRepoSlug}/git/trees`, cleanToken, {
     base_tree: pushBaseTreeSha,
     tree,
   });
 
+  const partsLabel = [
+    effectiveEn ? 'EN' : null,
+    effectiveEs ? 'ES' : null,
+    effectiveComments ? 'comentarios' : null,
+  ].filter(Boolean).join(' + ');
+
+  const shortCodeUpper = entry.shortCode || entry.id.toUpperCase();
+  const commitMessage = isNewExam
+    ? `feat(exam): añadir examen ${entry.title} (${shortCodeUpper})`
+    : `feat(exam): actualizar ${partsLabel} en ${entry.title} (${shortCodeUpper})`;
+
   const commitObj = await githubRequest('POST', `/repos/${pushRepoSlug}/git/commits`, cleanToken, {
-    message: `feat(exam): añadir examen ${entry.title} (${entry.shortCode || entry.id.toUpperCase()})`,
+    message: commitMessage,
     tree: treeObj.sha,
     parents: [pushBaseCommitSha],
   });
 
-  onStatus(`Creando rama '${desiredBranch}' y abriendo Pull Request hacia ${baseBranch}…`);
-  const finalBranch = await createUniqueBranchRef(pushRepoSlug, desiredBranch, commitObj.sha, cleanToken);
+  onStatus(`Comprobando ramas previas y creando '${desiredBranch}' hacia ${baseBranch}…`);
+  const finalBranch = await createUniqueBranchRef(
+    pushRepoSlug,
+    desiredBranch,
+    commitObj.sha,
+    cleanToken,
+    FIXED_TARGET_REPO_SLUG
+  );
   const prHead = usedFork ? `${userLogin}:${finalBranch}` : finalBranch;
 
+  const prTitle = isNewExam
+    ? `Nuevo examen: ${entry.title} (${shortCodeUpper})`
+    : `Actualización (${shortCodeUpper} · ${partsLabel}): ${entry.title}`;
+
   const prBody = [
-    '## Nuevo examen comunitario pendiente de validación',
+    isNewExam
+      ? '## Nuevo examen comunitario pendiente de validación'
+      : '## Actualización comunitaria pendiente de validación',
     '',
     `- **ID:** \`${entry.id}\``,
-    `- **Siglas:** \`${entry.shortCode || entry.id.toUpperCase()}\``,
+    `- **Siglas:** \`${shortCodeUpper}\``,
     `- **Título:** ${entry.title}`,
     `- **Proveedor:** ${entry.provider || 'Comunidad'}`,
     `- **Rama:** \`${finalBranch}\` -> \`${baseBranch}\``,
-    `- **Traducción ES:** ${files.questionsEsJson ? 'Sí (`questions_es.json`)' : 'No'}`,
-    `- **Comentarios:** ${files.commentsJson ? 'Sí (`comments.json`)' : 'No'}`,
+    `- **Preguntas EN:** ${effectiveEn ? 'Actualizadas (`questions_en.json`)' : 'Sin cambios'}`,
+    `- **Preguntas ES:** ${effectiveEs ? 'Actualizadas (`questions_es.json`)' : 'Sin cambios'}`,
+    `- **Comentarios:** ${effectiveComments ? 'Actualizados (`comments.json`)' : 'Sin cambios'}`,
     '',
-    'Al aprobar y hacer merge de esta PR en `main`, el examen quedará disponible automáticamente para todos en GitHub Pages y en la próxima compilación de Android.',
+    'Al aprobar y hacer merge de esta PR en `main`, los cambios quedarán disponibles automáticamente para todos en GitHub Pages y en la próxima compilación de Android.',
   ].join('\n');
 
   const prObj = await githubRequest('POST', `/repos/${FIXED_TARGET_REPO_SLUG}/pulls`, cleanToken, {
-    title: `Nuevo examen: ${entry.title} (${entry.shortCode || entry.id.toUpperCase()})`,
+    title: prTitle,
     head: prHead,
     base: baseBranch,
     body: prBody,

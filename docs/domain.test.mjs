@@ -22,9 +22,11 @@ import {
   sanitizeExamId,
 } from './domain.js';
 import {
+  buildExamBranchName,
   buildPrBundleEntries,
   buildZipBytes,
   mergeCatalogJson,
+  resolveNextSequentialBranch,
   sanitizeBranchName,
 } from './github-pr.js';
 
@@ -134,7 +136,95 @@ test('web unanswered, failed pool, manual override, and multi-exam LWW merge mat
 test('github-pr helpers sanitize branches, merge catalogs cleanly, and build valid PKZIP bundle', () => {
   assert.equal(sanitizeBranchName('  Professional Cloud Architect (ES)! '), 'professional-cloud-architect-es');
   assert.equal(sanitizeBranchName('Diseño / GCP'), 'diseno-gcp');
+  assert.equal(sanitizeBranchName('comments/Associate Cloud Engineer'), 'comments/associate-cloud-engineer');
   assert.equal(sanitizeBranchName('///'), 'nuevo-examen');
+
+  assert.equal(buildExamBranchName('Professional Cloud Architect', { commentsOnly: false }), 'professional-cloud-architect');
+  assert.equal(buildExamBranchName('Associate Cloud Engineer', { commentsOnly: true }), 'comments/associate-cloud-engineer');
+
+  // All 7 multi-file update branch combinations
+  assert.equal(
+    buildExamBranchName('Associate Cloud Engineer', {
+      includeQuestionsEn: true,
+      includeQuestionsEs: true,
+      includeComments: true,
+    }),
+    'associate-cloud-engineer'
+  );
+  assert.equal(
+    buildExamBranchName('Associate Cloud Engineer', {
+      includeQuestionsEn: false,
+      includeQuestionsEs: false,
+      includeComments: true,
+    }),
+    'comments/associate-cloud-engineer'
+  );
+  assert.equal(
+    buildExamBranchName('Associate Cloud Engineer', {
+      includeQuestionsEn: true,
+      includeQuestionsEs: true,
+      includeComments: false,
+    }),
+    'asks/associate-cloud-engineer'
+  );
+  assert.equal(
+    buildExamBranchName('Associate Cloud Engineer', {
+      includeQuestionsEn: true,
+      includeQuestionsEs: false,
+      includeComments: false,
+    }),
+    'eng-asks/associate-cloud-engineer'
+  );
+  assert.equal(
+    buildExamBranchName('Associate Cloud Engineer', {
+      includeQuestionsEn: false,
+      includeQuestionsEs: true,
+      includeComments: false,
+    }),
+    'spa-asks/associate-cloud-engineer'
+  );
+  assert.equal(
+    buildExamBranchName('Associate Cloud Engineer', {
+      includeQuestionsEn: true,
+      includeQuestionsEs: false,
+      includeComments: true,
+    }),
+    'eng-asks&comments/associate-cloud-engineer'
+  );
+  assert.equal(
+    buildExamBranchName('Associate Cloud Engineer', {
+      includeQuestionsEn: false,
+      includeQuestionsEs: true,
+      includeComments: true,
+    }),
+    'spa-asks&comments/associate-cloud-engineer'
+  );
+
+  assert.equal(resolveNextSequentialBranch('professional-cloud-architect', []), 'professional-cloud-architect');
+  assert.equal(
+    resolveNextSequentialBranch('professional-cloud-architect', ['professional-cloud-architect']),
+    'professional-cloud-architect-2'
+  );
+  assert.equal(
+    resolveNextSequentialBranch('comments/associate-cloud-engineer', [
+      'comments/associate-cloud-engineer',
+      'comments/associate-cloud-engineer-2',
+    ]),
+    'comments/associate-cloud-engineer-3'
+  );
+  assert.equal(
+    resolveNextSequentialBranch('eng-asks&comments/associate-cloud-engineer', [
+      'eng-asks&comments/associate-cloud-engineer',
+    ]),
+    'eng-asks&comments/associate-cloud-engineer-2'
+  );
+  assert.equal(
+    resolveNextSequentialBranch('spa-asks&comments/associate-cloud-engineer', [
+      'spa-asks&comments/associate-cloud-engineer',
+      'spa-asks&comments/associate-cloud-engineer-2',
+    ]),
+    'spa-asks&comments/associate-cloud-engineer-3'
+  );
 
   const baseCatalog = JSON.stringify([
     {
@@ -150,6 +240,24 @@ test('github-pr helpers sanitize branches, merge catalogs cleanly, and build val
       commentsPath: './exams/ace/comments.json',
     },
   ]);
+
+  const partialEnOnlyEntry = {
+    id: 'ace',
+    shortCode: 'ACE',
+    title: 'Associate Cloud Engineer',
+    provider: 'Google Cloud',
+    description: 'Base',
+    primaryLanguage: 'EN',
+    secondaryLanguage: null,
+    questionsPath: './exams/ace/questions_en.json',
+    questionsEsPath: null,
+    commentsPath: null,
+  };
+  const preservedWeb = JSON.parse(
+    mergeCatalogJson(baseCatalog, partialEnOnlyEntry, true, { includeEs: false, includeComments: false })
+  );
+  assert.equal(preservedWeb[0].questionsEsPath, './exams/ace/questions_es.json');
+  assert.equal(preservedWeb[0].commentsPath, './exams/ace/comments.json');
 
   const customEntry = {
     id: 'pca',
@@ -182,6 +290,20 @@ test('github-pr helpers sanitize branches, merge catalogs cleanly, and build val
   assert.ok(bundleEntries.some((e) => e.path === 'docs/exams/pca/questions_en.json'));
   assert.ok(bundleEntries.some((e) => e.path === 'app/src/main/assets/exams/pca/questions_en.json'));
   assert.ok(bundleEntries.some((e) => e.path === 'README_PR.md'));
+
+  // Partial EN-only PR bundle only emits EN question files and unchanged/preserved catalog
+  const partialEntries = buildPrBundleEntries({
+    entry: partialEnOnlyEntry,
+    files: { questionsJson: '[]', questionsEsJson: '[]', commentsJson: '{}' },
+    branchName: 'eng-asks/associate-cloud-engineer',
+    bundledCatalogText: baseCatalog,
+    includeEn: true,
+    includeEs: false,
+    includeComments: false,
+  });
+  assert.ok(partialEntries.some((e) => e.path === 'docs/exams/ace/questions_en.json'));
+  assert.ok(!partialEntries.some((e) => e.path === 'docs/exams/ace/questions_es.json'));
+  assert.ok(!partialEntries.some((e) => e.path === 'docs/exams/ace/comments.json'));
 
   const zipBytes = buildZipBytes(bundleEntries);
   // PKZIP local header magic "PK\x03\x04" and EOCD "PK\x05\x06"

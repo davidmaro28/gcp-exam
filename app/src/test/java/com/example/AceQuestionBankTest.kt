@@ -317,7 +317,117 @@ class AceQuestionBankTest {
             "diseno-arquitectura-gcp",
             GitHubExamContributor.sanitizeBranchName("Diseño Arquitectura / GCP"),
         )
+        assertEquals(
+            "comments/associate-cloud-engineer",
+            GitHubExamContributor.sanitizeBranchName("comments/Associate Cloud Engineer"),
+        )
         assertEquals("nuevo-examen", GitHubExamContributor.sanitizeBranchName("   ///   "))
+
+        assertEquals(
+            "professional-cloud-architect",
+            GitHubExamContributor.buildBranchName("Professional Cloud Architect", isCommentsOnly = false),
+        )
+        assertEquals(
+            "comments/associate-cloud-engineer",
+            GitHubExamContributor.buildBranchName("Associate Cloud Engineer", isCommentsOnly = true),
+        )
+
+        // All 7 multi-file update branch combinations
+        assertEquals(
+            "associate-cloud-engineer",
+            GitHubExamContributor.buildBranchName(
+                "Associate Cloud Engineer",
+                includeQuestionsEn = true,
+                includeQuestionsEs = true,
+                includeComments = true,
+            ),
+        )
+        assertEquals(
+            "comments/associate-cloud-engineer",
+            GitHubExamContributor.buildBranchName(
+                "Associate Cloud Engineer",
+                includeQuestionsEn = false,
+                includeQuestionsEs = false,
+                includeComments = true,
+            ),
+        )
+        assertEquals(
+            "asks/associate-cloud-engineer",
+            GitHubExamContributor.buildBranchName(
+                "Associate Cloud Engineer",
+                includeQuestionsEn = true,
+                includeQuestionsEs = true,
+                includeComments = false,
+            ),
+        )
+        assertEquals(
+            "eng-asks/associate-cloud-engineer",
+            GitHubExamContributor.buildBranchName(
+                "Associate Cloud Engineer",
+                includeQuestionsEn = true,
+                includeQuestionsEs = false,
+                includeComments = false,
+            ),
+        )
+        assertEquals(
+            "spa-asks/associate-cloud-engineer",
+            GitHubExamContributor.buildBranchName(
+                "Associate Cloud Engineer",
+                includeQuestionsEn = false,
+                includeQuestionsEs = true,
+                includeComments = false,
+            ),
+        )
+        assertEquals(
+            "eng-asks&comments/associate-cloud-engineer",
+            GitHubExamContributor.buildBranchName(
+                "Associate Cloud Engineer",
+                includeQuestionsEn = true,
+                includeQuestionsEs = false,
+                includeComments = true,
+            ),
+        )
+        assertEquals(
+            "spa-asks&comments/associate-cloud-engineer",
+            GitHubExamContributor.buildBranchName(
+                "Associate Cloud Engineer",
+                includeQuestionsEn = false,
+                includeQuestionsEs = true,
+                includeComments = true,
+            ),
+        )
+
+        assertEquals(
+            "professional-cloud-architect-2",
+            GitHubExamContributor.resolveNextSequentialBranch(
+                "professional-cloud-architect",
+                listOf("professional-cloud-architect"),
+            ),
+        )
+        assertEquals(
+            "comments/associate-cloud-engineer-3",
+            GitHubExamContributor.resolveNextSequentialBranch(
+                "comments/associate-cloud-engineer",
+                listOf("comments/associate-cloud-engineer", "comments/associate-cloud-engineer-2"),
+            ),
+        )
+        assertEquals(
+            "eng-asks&comments/associate-cloud-engineer-2",
+            GitHubExamContributor.resolveNextSequentialBranch(
+                "eng-asks&comments/associate-cloud-engineer",
+                listOf("eng-asks&comments/associate-cloud-engineer"),
+            ),
+        )
+        assertEquals(
+            "spa-asks&comments/associate-cloud-engineer-3",
+            GitHubExamContributor.resolveNextSequentialBranch(
+                "spa-asks&comments/associate-cloud-engineer",
+                listOf(
+                    "spa-asks&comments/associate-cloud-engineer",
+                    "spa-asks&comments/associate-cloud-engineer-2",
+                ),
+            ),
+        )
 
         val existingCatalog = """
             [
@@ -335,6 +445,30 @@ class AceQuestionBankTest {
               }
             ]
         """.trimIndent()
+
+        val partialAceEnOnly = ExamCatalogEntry(
+            id = "ace",
+            shortCode = "ACE",
+            title = "Associate Cloud Engineer",
+            provider = "Google Cloud",
+            description = "Original ACE",
+            primaryLanguage = "EN",
+            secondaryLanguage = null,
+            questionsPath = "./exams/ace/questions_en.json",
+            questionsEsPath = null,
+            commentsPath = null,
+        )
+        val preservedWeb = org.json.JSONArray(
+            GitHubExamContributor.mergeCatalogJson(
+                existingCatalogJson = existingCatalog,
+                entry = partialAceEnOnly,
+                isWeb = true,
+                includeEs = false,
+                includeComments = false,
+            )
+        )
+        assertEquals("./exams/ace/questions_es.json", preservedWeb.getJSONObject(0).getString("questionsEsPath"))
+        assertEquals("./exams/ace/comments.json", preservedWeb.getJSONObject(0).getString("commentsPath"))
 
         val newEntry = ExamCatalogEntry(
             id = "pca",

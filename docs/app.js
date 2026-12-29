@@ -46,9 +46,9 @@ import {
 } from './firebase-sync.js';
 
 import {
+  buildExamBranchName,
   buildPrBundleEntries,
   buildZipBlob,
-  sanitizeBranchName,
   submitExamPullRequest,
 } from './github-pr.js';
 
@@ -62,6 +62,7 @@ const STORAGE_KEYS = {
   SELECTED_EXAM: 'exam_prep_selected_exam_v1',
   CUSTOM_EXAMS: 'exam_prep_custom_exams_v1',
   COMMENT_OVERRIDES: 'exam_prep_comment_overrides_v1',
+  EXAM_OVERRIDES: 'exam_prep_exam_overrides_v1',
   THEME: 'ace_exam_theme_v1',
   LEGACY_MIGRATED: 'exam_prep_profile_migrated_v2',
 };
@@ -120,6 +121,7 @@ const state = {
   bundledCatalog: [],
   customExams: loadJsonStorage(STORAGE_KEYS.CUSTOM_EXAMS, []),
   commentOverrides: loadJsonStorage(STORAGE_KEYS.COMMENT_OVERRIDES, {}),
+  examOverrides: loadJsonStorage(STORAGE_KEYS.EXAM_OVERRIDES, {}),
   activeProfileId: GUEST_PROFILE_ID,
   selectedExamId: null,
   bank: null,
@@ -398,6 +400,7 @@ function saveStorage() {
     });
     localStorage.setItem(STORAGE_KEYS.CUSTOM_EXAMS, JSON.stringify(state.customExams));
     localStorage.setItem(STORAGE_KEYS.COMMENT_OVERRIDES, JSON.stringify(state.commentOverrides));
+    localStorage.setItem(STORAGE_KEYS.EXAM_OVERRIDES, JSON.stringify(state.examOverrides));
   } catch (err) {
     console.warn('localStorage write failed:', err);
   }
@@ -445,6 +448,34 @@ function generateId(prefix, len) {
   crypto.getRandomValues(bytes);
   const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('').slice(0, len);
   return `${prefix}_${hex}`;
+}
+
+function getExamOverrides(examId) {
+  const raw = state.examOverrides?.[examId] || {};
+  return {
+    en: Boolean(raw.en),
+    es: Boolean(raw.es),
+    comments: Boolean(raw.comments || state.commentOverrides?.[examId]),
+  };
+}
+
+function setExamOverrideFlags(examId, { en, es, comments }) {
+  const prev = getExamOverrides(examId);
+  const next = {
+    en: en !== undefined ? Boolean(en) : prev.en,
+    es: es !== undefined ? Boolean(es) : prev.es,
+    comments: comments !== undefined ? Boolean(comments) : prev.comments,
+  };
+  if (next.en || next.es || next.comments) {
+    state.examOverrides[examId] = next;
+  } else {
+    delete state.examOverrides[examId];
+  }
+  if (next.comments) {
+    state.commentOverrides[examId] = true;
+  } else {
+    delete state.commentOverrides[examId];
+  }
 }
 
 function getAllExams() {
@@ -522,7 +553,9 @@ async function loadExamById(examId) {
   let rawEn = null;
   let rawEs = [];
   let commentsMap = new Map();
-  let hasOverride = false;
+  let hasCommentsOverride = false;
+  let hasEnOverride = false;
+  let hasEsOverride = false;
 
   if (entry.isCustom) {
     const qText = await idbGet(fileKey(entry.id, 'questions'));
@@ -535,14 +568,52 @@ async function loadExamById(examId) {
   } else {
     const resEn = await fetch(entry.questionsPath);
     if (!resEn.ok) throw new Error(`No se pudo descargar ${entry.questionsPath}`);
-    rawEn = await resEn.json();
+    const bundledEnText = await resEn.text();
+    let localEnText = await idbGet(fileKey(entry.id, 'questions'));
+    if (localEnText && localEnText.trim() === bundledEnText.trim()) {
+      await idbDelete(fileKey(entry.id, 'questions'));
+      localEnText = null;
+    }
+    if (localEnText) {
+      try {
+        rawEn = JSON.parse(localEnText);
+        hasEnOverride = Array.isArray(rawEn) && rawEn.length > 0;
+      } catch {
+        hasEnOverride = false;
+        rawEn = null;
+      }
+    }
+    if (!rawEn) {
+      rawEn = JSON.parse(bundledEnText);
+    }
 
+    let bundledEsText = null;
     if (entry.questionsEsPath) {
       try {
         const resEs = await fetch(entry.questionsEsPath);
         if (resEs.ok) {
-          rawEs = await resEs.json();
+          bundledEsText = await resEs.text();
         }
+      } catch {
+        bundledEsText = null;
+      }
+    }
+    let localEsText = await idbGet(fileKey(entry.id, 'questions_es'));
+    if (localEsText && bundledEsText && localEsText.trim() === bundledEsText.trim()) {
+      await idbDelete(fileKey(entry.id, 'questions_es'));
+      localEsText = null;
+    }
+    if (localEsText) {
+      try {
+        rawEs = JSON.parse(localEsText);
+        hasEsOverride = Array.isArray(rawEs) && rawEs.length > 0;
+      } catch {
+        hasEsOverride = false;
+        rawEs = [];
+      }
+    } else if (bundledEsText) {
+      try {
+        rawEs = JSON.parse(bundledEsText);
       } catch {
         rawEs = [];
       }
@@ -572,19 +643,24 @@ async function loadExamById(examId) {
     overrideCommentsText.trim() === bundledCommentsRawText.trim()
   ) {
     await idbDelete(fileKey(entry.id, 'comments'));
-    delete state.commentOverrides[entry.id];
     overrideCommentsText = null;
   }
 
   if (overrideCommentsText) {
     try {
       localCommentsMap = parseCommentsJson(overrideCommentsText);
-      hasOverride = localCommentsMap.size > 0;
+      hasCommentsOverride = localCommentsMap.size > 0;
     } catch {
       localCommentsMap = new Map();
-      hasOverride = false;
+      hasCommentsOverride = false;
     }
   }
+
+  setExamOverrideFlags(entry.id, {
+    en: entry.isCustom ? false : hasEnOverride,
+    es: entry.isCustom ? false : hasEsOverride,
+    comments: hasCommentsOverride,
+  });
 
   // Merge local comments over bundled comments by questionNumber so bundled comments are never broken
   commentsMap = new Map(bundledCommentsMap);
@@ -595,7 +671,7 @@ async function loadExamById(examId) {
   state.selectedExamId = entry.id;
   state.bank = buildQuestionBank(rawEn, rawEs, entry.id);
   state.commentsByQuestion = commentsMap;
-  state.hasImportedCommentsOverride = hasOverride;
+  state.hasImportedCommentsOverride = hasCommentsOverride;
   saveStorage();
 }
 
@@ -666,39 +742,74 @@ async function reconcileCustomExamsWithCatalog() {
 
     if (shouldDropLocalComments || !localCommentsText) {
       await idbDelete(fileKey(fromId, 'comments'));
-      delete state.commentOverrides[fromId];
+      setExamOverrideFlags(fromId, { en: false, es: false, comments: false });
       if (match.commentsPath) {
-        delete state.commentOverrides[toId];
+        setExamOverrideFlags(toId, { comments: false });
       }
     } else if (fromId !== toId) {
       await idbSet(fileKey(toId, 'comments'), localCommentsText);
       await idbDelete(fileKey(fromId, 'comments'));
-      delete state.commentOverrides[fromId];
-      state.commentOverrides[toId] = true;
+      setExamOverrideFlags(fromId, { en: false, es: false, comments: false });
+      setExamOverrideFlags(toId, { comments: true });
     }
   }
 
-  // Also clean redundant local comment overrides on bundled exams once their PR merges
+  // Also clean redundant local overrides on bundled exams once their PR merges
   for (const b of bundled) {
-    if (!b.commentsPath || !state.commentOverrides[b.id]) continue;
-    const localText = await idbGet(fileKey(b.id, 'comments'));
-    if (!localText) {
-      delete state.commentOverrides[b.id];
-      changed = true;
-      continue;
-    }
-    try {
-      const resC = await fetch(b.commentsPath);
-      if (resC.ok) {
-        const bundledText = await resC.text();
-        if (bundledText.trim() === localText.trim()) {
-          await idbDelete(fileKey(b.id, 'comments'));
-          delete state.commentOverrides[b.id];
-          changed = true;
+    const ov = getExamOverrides(b.id);
+    if (b.questionsPath && ov.en) {
+      const localEn = await idbGet(fileKey(b.id, 'questions'));
+      if (!localEn) {
+        setExamOverrideFlags(b.id, { en: false });
+        changed = true;
+      } else {
+        try {
+          const resEn = await fetch(b.questionsPath);
+          if (resEn.ok && (await resEn.text()).trim() === localEn.trim()) {
+            await idbDelete(fileKey(b.id, 'questions'));
+            setExamOverrideFlags(b.id, { en: false });
+            changed = true;
+          }
+        } catch {
+          // ignore offline
         }
       }
-    } catch {
-      // ignore offline
+    }
+    if (b.questionsEsPath && ov.es) {
+      const localEs = await idbGet(fileKey(b.id, 'questions_es'));
+      if (!localEs) {
+        setExamOverrideFlags(b.id, { es: false });
+        changed = true;
+      } else {
+        try {
+          const resEs = await fetch(b.questionsEsPath);
+          if (resEs.ok && (await resEs.text()).trim() === localEs.trim()) {
+            await idbDelete(fileKey(b.id, 'questions_es'));
+            setExamOverrideFlags(b.id, { es: false });
+            changed = true;
+          }
+        } catch {
+          // ignore offline
+        }
+      }
+    }
+    if (b.commentsPath && ov.comments) {
+      const localText = await idbGet(fileKey(b.id, 'comments'));
+      if (!localText) {
+        setExamOverrideFlags(b.id, { comments: false });
+        changed = true;
+      } else {
+        try {
+          const resC = await fetch(b.commentsPath);
+          if (resC.ok && (await resC.text()).trim() === localText.trim()) {
+            await idbDelete(fileKey(b.id, 'comments'));
+            setExamOverrideFlags(b.id, { comments: false });
+            changed = true;
+          }
+        } catch {
+          // ignore offline
+        }
+      }
     }
   }
 
@@ -730,7 +841,6 @@ function syncPrDraftFieldsFromDom() {
   const codeEl = document.getElementById('import-exam-code');
   const provEl = document.getElementById('import-exam-provider');
   const descEl = document.getElementById('import-exam-desc');
-  const branchEl = document.getElementById('pr-branch-input');
   const tokenEl = document.getElementById('pr-token-input');
   const sendPrEl = document.getElementById('inline-send-pr-checkbox');
 
@@ -738,7 +848,6 @@ function syncPrDraftFieldsFromDom() {
   if (codeEl) p.shortCode = codeEl.value;
   if (provEl) p.provider = provEl.value;
   if (descEl) p.description = descEl.value;
-  if (branchEl) p.branchName = branchEl.value;
   if (tokenEl) p.githubToken = tokenEl.value;
   if (sendPrEl) p.sendPr = Boolean(sendPrEl.checked);
 }
@@ -748,21 +857,13 @@ async function handleImportCommentsModalSubmit() {
   if (!p?.examId) return;
   syncPrDraftFieldsFromDom();
 
-  p.error = '';
-  if (!p.commentsText) {
-    p.error = 'Selecciona un archivo comments.json válido.';
-    renderModal();
-    return;
-  }
+  const includeEn = Boolean(p.questionsEnText);
+  const includeEs = Boolean(p.questionsEsText);
+  const includeComments = Boolean(p.commentsText);
 
-  let parsed;
-  try {
-    parsed = parseCommentsJson(p.commentsText);
-    if (parsed.size === 0) {
-      throw new Error('El archivo no contiene comentarios válidos.');
-    }
-  } catch (err) {
-    p.error = `Error en comments.json: ${err?.message || 'formato JSON inválido'}`;
+  p.error = '';
+  if (!includeEn && !includeEs && !includeComments) {
+    p.error = 'Selecciona al menos un archivo JSON (preguntas EN, preguntas ES y/o comentarios).';
     renderModal();
     return;
   }
@@ -774,13 +875,89 @@ async function handleImportCommentsModalSubmit() {
     return;
   }
 
+  const entry = getAllExams().find((item) => item.id === p.examId);
+  if (!entry) {
+    p.error = 'No se encontró el examen seleccionado.';
+    renderModal();
+    return;
+  }
+
+  let parsedCommentsCount = 0;
   try {
-    await idbSet(fileKey(p.examId, 'comments'), p.commentsText);
-    state.commentOverrides[p.examId] = true;
+    let rawEnForValidation = null;
+    let rawEsForValidation = [];
+
+    if (includeEn) {
+      rawEnForValidation = JSON.parse(p.questionsEnText);
+      if (!Array.isArray(rawEnForValidation) || rawEnForValidation.length === 0) {
+        throw new Error('El archivo questions_en.json debe ser un array de preguntas no vacío.');
+      }
+    }
+    if (includeEs) {
+      rawEsForValidation = JSON.parse(p.questionsEsText);
+      if (!Array.isArray(rawEsForValidation) || rawEsForValidation.length === 0) {
+        throw new Error('El archivo questions_es.json debe ser un array de preguntas no vacío.');
+      }
+    }
+    if (includeEn || includeEs) {
+      const existingFiles = await readExamFilesForPr(entry);
+      const effectiveRawEn = rawEnForValidation || JSON.parse(existingFiles.questionsJson);
+      const effectiveRawEs = includeEs
+        ? rawEsForValidation
+        : existingFiles.questionsEsJson
+          ? JSON.parse(existingFiles.questionsEsJson)
+          : [];
+      const bankCheck = buildQuestionBank(effectiveRawEn, effectiveRawEs, entry.id);
+      if (bankCheck.eligibleQuestions.length === 0) {
+        throw new Error('El archivo de preguntas no contiene preguntas válidas elegibles.');
+      }
+    }
+    if (includeComments) {
+      const parsed = parseCommentsJson(p.commentsText);
+      if (parsed.size === 0) {
+        throw new Error('El archivo comments.json no contiene comentarios válidos.');
+      }
+      parsedCommentsCount = parsed.size;
+    }
+  } catch (err) {
+    p.error = err?.message || 'El formato de alguno de los archivos JSON no es válido.';
+    renderModal();
+    return;
+  }
+
+  const updatedParts = [
+    includeEn ? 'EN' : null,
+    includeEs ? 'ES' : null,
+    includeComments ? `comentarios (${parsedCommentsCount} preg.)` : null,
+  ].filter(Boolean).join(' + ');
+
+  try {
+    if (includeEn) {
+      await idbSet(fileKey(p.examId, 'questions'), p.questionsEnText);
+    }
+    if (includeEs) {
+      await idbSet(fileKey(p.examId, 'questions_es'), p.questionsEsText);
+    }
+    if (includeComments) {
+      await idbSet(fileKey(p.examId, 'comments'), p.commentsText);
+    }
+
     const custom = state.customExams.find((c) => c.id === p.examId);
     if (custom) {
-      custom.hasCommentsFile = true;
+      if (includeEs) {
+        custom.secondaryLanguage = 'ES';
+        custom.questionsEsPath = 'idb://questions_es';
+      }
+      if (includeComments) {
+        custom.hasCommentsFile = true;
+        custom.commentsPath = 'idb://comments';
+      }
     }
+    setExamOverrideFlags(p.examId, {
+      en: entry.isCustom ? false : includeEn ? true : undefined,
+      es: entry.isCustom ? false : includeEs ? true : undefined,
+      comments: includeComments ? true : undefined,
+    });
     saveStorage();
 
     if (state.selectedExamId === p.examId) {
@@ -791,29 +968,34 @@ async function handleImportCommentsModalSubmit() {
       state.modal = null;
       state.modalPayload = null;
       render();
-      showToast(`Comentarios guardados solo en local (${parsed.size} preguntas). Solo se verán en este navegador.`);
+      showToast(`Actualización (${updatedParts}) guardada solo en local en este navegador.`);
       return;
-    }
-
-    const entry = getAllExams().find((item) => item.id === p.examId);
-    if (!entry) {
-      throw new Error('No se encontró el examen seleccionado.');
     }
 
     p.submitting = true;
     p.error = '';
-    p.statusText = 'Preparando archivos del examen…';
+    p.statusText = 'Preparando archivos actualizados…';
     p.result = null;
     renderModal();
 
-    const files = await readExamFilesForPr(entry);
+    const updatedEntry = getAllExams().find((item) => item.id === p.examId) || entry;
+    const files = await readExamFilesForPr(updatedEntry);
+    const autoBranch = buildExamBranchName(updatedEntry.title || updatedEntry.id, {
+      includeQuestionsEn: includeEn,
+      includeQuestionsEs: includeEs,
+      includeComments: includeComments,
+    });
     const result = await submitExamPullRequest({
       entry: {
-        ...entry,
-        hasImportedCommentsOverride: true,
+        ...updatedEntry,
+        hasImportedCommentsOverride: getExamOverrides(updatedEntry.id).comments,
       },
       files,
-      branchNameInput: p.branchName || entry.title || entry.id,
+      branchNameInput: autoBranch,
+      isNewExam: false,
+      includeEn,
+      includeEs,
+      includeComments,
       githubToken: token,
       onStatus: (msg) => {
         if (state.modal === 'import_comments' && state.modalPayload) {
@@ -831,24 +1013,32 @@ async function handleImportCommentsModalSubmit() {
     p.submitting = false;
     p.statusText = '';
     p.error = p.sendPr
-      ? `Comentarios guardados en local (${parsed.size} preguntas), pero falló la PR: ${err?.message || 'revisa tu token de GitHub.'}`
-      : err?.message || 'No se pudieron guardar los comentarios.';
+      ? `Actualización (${updatedParts}) guardada en local, pero falló la PR: ${err?.message || 'revisa tu token de GitHub.'}`
+      : err?.message || 'No se pudieron guardar los archivos actualizados.';
     render();
   }
 }
 
 async function clearLocalCommentsOverride(examId) {
+  const entry = getAllExams().find((e) => e.id === examId);
   await idbDelete(fileKey(examId, 'comments'));
-  delete state.commentOverrides[examId];
-  const custom = state.customExams.find((c) => c.id === examId);
-  if (custom) {
-    custom.hasCommentsFile = false;
+  if (entry && !entry.isCustom) {
+    await idbDelete(fileKey(examId, 'questions'));
+    await idbDelete(fileKey(examId, 'questions_es'));
+    setExamOverrideFlags(examId, { en: false, es: false, comments: false });
+  } else {
+    setExamOverrideFlags(examId, { comments: false });
+    const custom = state.customExams.find((c) => c.id === examId);
+    if (custom) {
+      custom.hasCommentsFile = false;
+      custom.commentsPath = null;
+    }
   }
   saveStorage();
   if (state.selectedExamId === examId) {
     await loadExamById(examId);
   }
-  showToast('Comentarios locales eliminados.');
+  showToast(entry && !entry.isCustom ? 'Cambios locales eliminados.' : 'Comentarios locales eliminados.');
   render();
 }
 
@@ -953,6 +1143,7 @@ async function handleImportCustomExamSubmit() {
     p.result = null;
     renderModal();
 
+    const autoBranch = buildExamBranchName(title || candidateId, { commentsOnly: false });
     const result = await submitExamPullRequest({
       entry: newEntry,
       files: {
@@ -960,7 +1151,11 @@ async function handleImportCustomExamSubmit() {
         questionsEsJson: p.questionsEsText || null,
         commentsJson: p.commentsText || null,
       },
-      branchNameInput: p.branchName || title || candidateId,
+      branchNameInput: autoBranch,
+      isNewExam: true,
+      includeEn: true,
+      includeEs: Boolean(p.questionsEsText),
+      includeComments: Boolean(p.commentsText),
       githubToken: token,
       onStatus: (msg) => {
         if (state.modal === 'import_exam' && state.modalPayload) {
@@ -989,7 +1184,7 @@ async function handleImportCustomExamSubmit() {
 
 async function deleteCustomExam(examId) {
   state.customExams = state.customExams.filter((e) => e.id !== examId);
-  delete state.commentOverrides[examId];
+  setExamOverrideFlags(examId, { en: false, es: false, comments: false });
   await idbDelete(fileKey(examId, 'questions'));
   await idbDelete(fileKey(examId, 'questions_es'));
   await idbDelete(fileKey(examId, 'comments'));
@@ -1014,23 +1209,26 @@ async function readExamFilesForPr(entry) {
   let questionsEsJson = null;
   let commentsJson = null;
 
-  if (entry.isCustom) {
-    questionsJson = await idbGet(fileKey(entry.id, 'questions'));
-    if (!questionsJson) {
-      throw new Error(`No se encontró questions.json guardado para '${entry.title}'.`);
-    }
-    questionsEsJson = (await idbGet(fileKey(entry.id, 'questions_es'))) || null;
+  const localQuestions = await idbGet(fileKey(entry.id, 'questions'));
+  if (localQuestions) {
+    questionsJson = localQuestions;
+  } else if (entry.isCustom) {
+    throw new Error(`No se encontró questions.json guardado para '${entry.title}'.`);
   } else {
     const resEn = await fetch(entry.questionsPath);
     if (!resEn.ok) throw new Error(`No se pudo leer ${entry.questionsPath}`);
     questionsJson = await resEn.text();
-    if (entry.questionsEsPath) {
-      try {
-        const resEs = await fetch(entry.questionsEsPath);
-        if (resEs.ok) questionsEsJson = await resEs.text();
-      } catch {
-        questionsEsJson = null;
-      }
+  }
+
+  const localQuestionsEs = await idbGet(fileKey(entry.id, 'questions_es'));
+  if (localQuestionsEs) {
+    questionsEsJson = localQuestionsEs;
+  } else if (!entry.isCustom && entry.questionsEsPath) {
+    try {
+      const resEs = await fetch(entry.questionsEsPath);
+      if (resEs.ok) questionsEsJson = await resEs.text();
+    } catch {
+      questionsEsJson = null;
     }
   }
 
@@ -1049,13 +1247,42 @@ async function readExamFilesForPr(entry) {
   return { questionsJson, questionsEsJson, commentsJson };
 }
 
+function getSharePrFlags(entry) {
+  const ov = getExamOverrides(entry.id);
+  if (entry.isCustom) {
+    return {
+      isNewExam: true,
+      includeEn: true,
+      includeEs: Boolean(entry.questionsEsPath || entry.secondaryLanguage || ov.es),
+      includeComments: Boolean(entry.commentsPath || entry.hasCommentsFile || ov.comments),
+    };
+  }
+  const hasAny = ov.en || ov.es || ov.comments;
+  return {
+    isNewExam: false,
+    includeEn: hasAny ? ov.en : false,
+    includeEs: hasAny ? ov.es : false,
+    includeComments: hasAny ? ov.comments : true,
+  };
+}
+
+function getSharePrBranchName(entry) {
+  const flags = getSharePrFlags(entry);
+  const seed = entry.title || entry.id || 'examen';
+  if (flags.isNewExam) {
+    return buildExamBranchName(seed, { commentsOnly: false });
+  }
+  return buildExamBranchName(seed, {
+    includeQuestionsEn: flags.includeEn,
+    includeQuestionsEs: flags.includeEs,
+    includeComments: flags.includeComments,
+  });
+}
+
 async function handleSubmitExamPr() {
   const p = state.modalPayload;
   if (!p?.entry) return;
-  const branchEl = document.getElementById('pr-branch-input');
   const tokenEl = document.getElementById('pr-token-input');
-
-  p.branchName = (branchEl?.value || p.branchName || '').trim();
   const token = (tokenEl?.value || '').trim();
 
   if (!token) {
@@ -1071,14 +1298,20 @@ async function handleSubmitExamPr() {
   renderModal();
 
   try {
+    const flags = getSharePrFlags(p.entry);
+    const autoBranch = getSharePrBranchName(p.entry);
     const files = await readExamFilesForPr(p.entry);
     const result = await submitExamPullRequest({
       entry: {
         ...p.entry,
-        hasImportedCommentsOverride: Boolean(state.commentOverrides[p.entry.id]),
+        hasImportedCommentsOverride: getExamOverrides(p.entry.id).comments,
       },
       files,
-      branchNameInput: p.branchName,
+      branchNameInput: autoBranch,
+      isNewExam: flags.isNewExam,
+      includeEn: flags.includeEn,
+      includeEs: flags.includeEs,
+      includeComments: flags.includeComments,
       githubToken: token,
       onStatus: (msg) => {
         if (state.modal === 'share_exam_pr' && state.modalPayload) {
@@ -1103,9 +1336,8 @@ async function handleSubmitExamPr() {
 async function handleDownloadPrZip() {
   const p = state.modalPayload;
   if (!p?.entry) return;
-  const branchEl = document.getElementById('pr-branch-input');
-  p.branchName = (branchEl?.value || p.branchName || '').trim();
-  const cleanBranch = sanitizeBranchName(p.branchName || p.entry.title || p.entry.id);
+  const flags = getSharePrFlags(p.entry);
+  const cleanBranch = getSharePrBranchName(p.entry);
 
   try {
     const files = await readExamFilesForPr(p.entry);
@@ -1120,11 +1352,14 @@ async function handleDownloadPrZip() {
     const entries = buildPrBundleEntries({
       entry: {
         ...p.entry,
-        hasImportedCommentsOverride: Boolean(state.commentOverrides[p.entry.id]),
+        hasImportedCommentsOverride: getExamOverrides(p.entry.id).comments,
       },
       files,
       branchName: cleanBranch,
       bundledCatalogText,
+      includeEn: flags.includeEn,
+      includeEs: flags.includeEs,
+      includeComments: flags.includeComments,
     });
     const blob = buildZipBlob(entries);
     const url = URL.createObjectURL(blob);
@@ -1777,15 +2012,38 @@ function renderCommunityCommentsSection(questionNumber, scopePrefix) {
   `;
 }
 
+function renderAutoBranchPreviewHtml(autoBranchName) {
+  return `
+    <div class="notice-box surface" style="flex-direction:column;gap:4px;">
+      <div style="font-size:12px;font-weight:600;color:var(--on-surface-variant);">Rama automática</div>
+      <div style="font-size:13px;">
+        ${autoBranchName
+          ? `<code id="pr-branch-preview-code">${escapeHtml(autoBranchName)}</code> → <code>main</code>`
+          : `<span id="pr-branch-preview-code" style="color:var(--on-surface-variant);">Selecciona al menos un archivo JSON para generar la rama</span>`}
+      </div>
+      <div style="font-size:11.5px;color:var(--on-surface-variant);">
+        Se comprobará en GitHub si esa rama ya existe para añadir un secuencial (<code>-2</code>, <code>-3</code>…) si es necesario.
+      </div>
+    </div>
+  `;
+}
+
+function renderPatPrivacyNoticeHtml() {
+  return `
+    <div class="notice-box primary" style="margin-top:6px;">
+      <span class="color-primary" style="flex-shrink:0;">${ICONS.lock}</span>
+      <span>Tu PAT <strong>NO se almacena en ningún sitio</strong> (ni en el navegador, ni en almacenamiento local ni en servidores): solo se usa en memoria en este instante para crear la rama y abrir la PR automáticamente. Permisos: <em>Contents</em> y <em>Pull requests</em> (Read &amp; write).</span>
+    </div>
+  `;
+}
+
 function renderInlinePrSection({
   sendPr,
-  branchName,
-  defaultBranchSeed,
+  autoBranchName,
   tokenValue,
   isSubmitting,
   localOnlyNotice,
 }) {
-  const cleanBranch = sanitizeBranchName(branchName || defaultBranchSeed || 'nuevo-examen');
   return `
     <div style="display:flex;flex-direction:column;gap:8px;">
       <label class="checkbox-row" style="border:1px solid var(--outline-variant);border-radius:10px;padding:10px;background:${sendPr ? 'color-mix(in srgb, var(--primary-container) 45%, transparent)' : 'color-mix(in srgb, var(--surface-variant) 45%, transparent)'};">
@@ -1793,7 +2051,7 @@ function renderInlinePrSection({
         <div style="flex:1;">
           <div style="font-size:14px;font-weight:600;">Enviar también como Pull Request</div>
           <div style="font-size:12px;color:var(--on-surface-variant);">
-            Se creará una rama hacia <code>main</code> pendiente de validación para compartirlo.
+            Se creará una rama automática hacia <code>main</code> pendiente de validación para compartirlo.
           </div>
         </div>
       </label>
@@ -1805,15 +2063,11 @@ function renderInlinePrSection({
           </div>
         `
         : `
-          <div>
-            <label for="pr-branch-input" style="display:block;font-size:12px;color:var(--on-surface-variant);margin-bottom:4px;">Nombre de la rama *</label>
-            <input id="pr-branch-input" type="text" maxlength="60" class="text-input" value="${escapeHtml(branchName || '')}" ${isSubmitting ? 'disabled' : ''} />
-            <div id="pr-branch-preview" style="font-size:11.5px;color:var(--on-surface-variant);margin-top:4px;">Rama final: <code>${escapeHtml(cleanBranch)}</code> → <code>main</code></div>
-          </div>
+          ${renderAutoBranchPreviewHtml(autoBranchName)}
           <div>
             <label for="pr-token-input" style="display:block;font-size:12px;color:var(--on-surface-variant);margin-bottom:4px;">Token personal GitHub (PAT) *</label>
             <input id="pr-token-input" type="password" autocomplete="off" class="text-input" placeholder="github_pat_… o ghp_…" value="${escapeHtml(tokenValue || '')}" ${isSubmitting ? 'disabled' : ''} />
-            <div style="font-size:11.5px;color:var(--on-surface-variant);margin-top:4px;">Permisos: Contents (Read &amp; write) y Pull requests (Read &amp; write). Solo se usa en memoria y nunca se guarda.</div>
+            ${renderPatPrivacyNoticeHtml()}
           </div>
         `}
     </div>
@@ -1881,10 +2135,11 @@ function renderExamsHubScreen() {
     .map((entry) => {
       const isDefault = entry.id === state.selectedExamId;
       const stats = getExamHubStats(entry.id);
-      const hasOverride = Boolean(state.commentOverrides[entry.id]);
-      const hasComments = Boolean(entry.commentsPath || entry.hasCommentsFile || hasOverride);
-      const hasEs = Boolean(entry.questionsEsPath || entry.secondaryLanguage);
-      const fileInputId = `hub-comments-file-${entry.id}`;
+      const ov = getExamOverrides(entry.id);
+      const hasQuestionOverride = !entry.isCustom && (ov.en || ov.es);
+      const hasOverride = entry.isCustom ? ov.comments : (ov.en || ov.es || ov.comments);
+      const hasComments = Boolean(entry.commentsPath || entry.hasCommentsFile || ov.comments);
+      const hasEs = Boolean(entry.questionsEsPath || entry.secondaryLanguage || ov.es);
 
       return `
         <article class="exam-hub-card ${isDefault ? 'selected' : ''}">
@@ -1904,11 +2159,11 @@ function renderExamsHubScreen() {
           </div>
 
           <div class="badge-row">
-            <span class="tag-chip tag-neutral">${hasEs ? 'Idiomas: EN / ES' : `Idioma: ${escapeHtml(entry.primaryLanguage || 'EN')}`}</span>
-            <span class="tag-chip ${hasOverride ? 'tag-secondary' : 'tag-neutral'}">
-              ${hasOverride && entry.commentsPath && !entry.isCustom
+            <span class="tag-chip ${hasQuestionOverride ? 'tag-secondary' : 'tag-neutral'}">${hasEs ? 'Idiomas: EN / ES' : `Idioma: ${escapeHtml(entry.primaryLanguage || 'EN')}`}${hasQuestionOverride ? ' · Local' : ''}</span>
+            <span class="tag-chip ${ov.comments ? 'tag-secondary' : 'tag-neutral'}">
+              ${ov.comments && entry.commentsPath && !entry.isCustom
                 ? 'Comentarios: incluidos + locales'
-                : hasOverride
+                : ov.comments
                   ? 'Comentarios locales'
                   : hasComments
                     ? 'Comentarios incluidos'
@@ -1922,14 +2177,10 @@ function renderExamsHubScreen() {
               : ''}
           </div>
 
-          ${hasComments
-            ? `
-              <div class="notice-box tertiary">
-                <span style="flex-shrink:0;">${ICONS.info}</span>
-                <span>Aviso: ya existen comentarios. Si añades un JSON sin enviar PR, se guardará únicamente en local (este navegador).</span>
-              </div>
-            `
-            : ''}
+          <div class="notice-box tertiary">
+            <span style="flex-shrink:0;">${ICONS.info}</span>
+            <span>Aviso: si actualizas archivos ya existentes sin enviar PR, se guardarán únicamente en local (este navegador).</span>
+          </div>
 
           <div style="display:flex;flex-direction:column;gap:8px;">
             <button type="button" class="btn btn-primary btn-full" data-action="select-exam" data-exam-id="${escapeHtml(entry.id)}">
@@ -1937,11 +2188,11 @@ function renderExamsHubScreen() {
               ${ICONS.arrowForward}
             </button>
             <button type="button" class="btn btn-outlined btn-full" data-action="request-import-comments" data-exam-id="${escapeHtml(entry.id)}">
-              ${ICONS.forum}
-              <span>Añadir comentarios (JSON)</span>
+              ${ICONS.upload}
+              <span>Actualizar preguntas y/o comentarios</span>
             </button>
             ${hasOverride
-              ? `<button type="button" class="btn btn-text" style="align-self:flex-end;" data-action="clear-local-comments" data-exam-id="${escapeHtml(entry.id)}">Quitar comentarios locales</button>`
+              ? `<button type="button" class="btn btn-text" style="align-self:flex-end;" data-action="clear-local-comments" data-exam-id="${escapeHtml(entry.id)}">${hasQuestionOverride ? 'Quitar cambios locales' : 'Quitar comentarios locales'}</button>`
               : ''}
             ${entry.isCustom || hasOverride
               ? `
@@ -2062,41 +2313,40 @@ function renderHomeScreen() {
   `;
 
   const commentsLoadedCount = state.commentsByQuestion.size;
+  const activeOv = getExamOverrides(examId);
+  const hasQuestionOverrideHome = !activeExam?.isCustom && (activeOv.en || activeOv.es);
+  const hasAnyOverrideHome = state.hasImportedCommentsOverride || hasQuestionOverrideHome;
   const commentsSourceLabel = state.hasImportedCommentsOverride ? 'incluidos + locales' : 'archivo incluido';
   const commentsCardHtml = `
     <section class="card card-md" style="background:color-mix(in srgb, var(--surface-variant) 42%, var(--surface));">
       <div style="display:flex;align-items:flex-start;gap:10px;">
         <span class="color-primary" style="flex-shrink:0;margin-top:2px;">${ICONS.forum}</span>
         <div style="flex:1;">
-          <div style="font-size:14px;font-weight:600;">Comentarios de comunidad (comments.json)</div>
+          <div style="font-size:14px;font-weight:600;">Preguntas y comentarios (JSON)</div>
           <div style="font-size:12.5px;color:var(--on-surface-variant);">
             ${commentsLoadedCount > 0
-              ? `${commentsLoadedCount} pregunta(s) con comentarios cargados (${commentsSourceLabel}). Se muestran bajo demanda tras responder.`
-              : 'Sin archivo comments.json cargado todavía para este examen.'}
+              ? `${commentsLoadedCount} pregunta(s) con comentarios (${commentsSourceLabel}).${hasQuestionOverrideHome ? ' Preguntas locales activas.' : ''} Se muestran bajo demanda tras responder.`
+              : `Sin comentarios cargados todavía para este examen.${hasQuestionOverrideHome ? ' Preguntas locales activas.' : ''}`}
           </div>
         </div>
       </div>
-      ${commentsLoadedCount > 0
-        ? `
-          <div class="notice-box tertiary">
-            <span style="flex-shrink:0;">${ICONS.info}</span>
-            <span>Aviso: Ya existen comentarios. Si añades otro JSON sin enviar PR, se guardará únicamente de forma local en este navegador.</span>
-          </div>
-        `
-        : ''}
+      <div class="notice-box tertiary">
+        <span style="flex-shrink:0;">${ICONS.info}</span>
+        <span>Aviso: Si actualizas preguntas o comentarios existentes sin enviar PR, se guardarán únicamente en local en este navegador.</span>
+      </div>
       <div style="display:flex;flex-direction:column;gap:8px;">
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
           <button type="button" class="btn btn-outlined" style="flex:1;" data-action="request-import-comments" data-exam-id="${escapeHtml(examId)}">
             ${ICONS.upload}
-            <span>Añadir comentarios (JSON)</span>
+            <span>Actualizar preguntas y/o comentarios</span>
           </button>
           <button type="button" class="btn btn-outlined" data-action="go-exams">
             ${ICONS.apps}
             <span>Exámenes</span>
           </button>
         </div>
-        ${state.hasImportedCommentsOverride
-          ? `<button type="button" class="btn btn-text" style="align-self:flex-end;" data-action="clear-local-comments" data-exam-id="${escapeHtml(examId)}">Quitar comentarios locales</button>`
+        ${hasAnyOverrideHome
+          ? `<button type="button" class="btn btn-text" style="align-self:flex-end;" data-action="clear-local-comments" data-exam-id="${escapeHtml(examId)}">${hasQuestionOverrideHome ? 'Quitar cambios locales' : 'Quitar comentarios locales'}</button>`
           : ''}
       </div>
     </section>
@@ -3036,8 +3286,7 @@ function renderModal() {
     const p = state.modalPayload || {};
     const isSubmitting = Boolean(p.submitting);
     const isSuccess = Boolean(p.result);
-    const defaultBranch = p.title || p.shortCode || 'nuevo-examen';
-    const branchValue = p.branchEdited ? p.branchName : sanitizeBranchName(defaultBranch);
+    const autoBranch = buildExamBranchName(p.title || p.shortCode || 'nuevo-examen', { commentsOnly: false });
 
     contentHtml = `
       <div style="display:flex;align-items:center;justify-content:space-between;">
@@ -3075,8 +3324,7 @@ function renderModal() {
 
         ${renderInlinePrSection({
           sendPr: Boolean(p.sendPr),
-          branchName: branchValue,
-          defaultBranchSeed: defaultBranch,
+          autoBranchName: autoBranch,
           tokenValue: p.githubToken || '',
           isSubmitting: isSubmitting || isSuccess,
           localOnlyNotice: 'Solo local: si no envías la PR, este examen y sus archivos solo se verán en local en este navegador.',
@@ -3098,39 +3346,78 @@ function renderModal() {
     const p = state.modalPayload || {};
     const isSubmitting = Boolean(p.submitting);
     const isSuccess = Boolean(p.result);
-    const defaultBranch = p.examTitle || p.examId || 'comentarios';
-    const branchValue = p.branchEdited ? p.branchName : sanitizeBranchName(defaultBranch);
+    const includeEn = Boolean(p.questionsEnText);
+    const includeEs = Boolean(p.questionsEsText);
+    const includeComments = Boolean(p.commentsText);
+    const hasAnyFile = includeEn || includeEs || includeComments;
+    const autoBranch = hasAnyFile
+      ? buildExamBranchName(p.examTitle || p.examId || 'examen', {
+          includeQuestionsEn: includeEn,
+          includeQuestionsEs: includeEs,
+          includeComments: includeComments,
+        })
+      : '';
+
+    const renderOptionalPickerRow = ({ inputId, field, loadedName, defaultLabel, iconHtml }) => `
+      <div style="display:flex;align-items:center;gap:6px;">
+        <label for="${inputId}" class="file-picker-btn ${loadedName ? 'loaded' : ''}" style="flex:1;margin:0;">
+          <span>${loadedName ? `${escapeHtml(loadedName)} ✓` : defaultLabel}</span>
+          ${iconHtml}
+        </label>
+        ${loadedName && !isSubmitting && !isSuccess
+          ? `<button type="button" class="icon-btn" title="Quitar archivo" aria-label="Quitar ${defaultLabel}" data-action="clear-update-field" data-field="${field}">${ICONS.close}</button>`
+          : ''}
+      </div>
+    `;
 
     contentHtml = `
       <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
-        <h2 class="top-title">Añadir comentarios (JSON)</h2>
+        <h2 class="top-title">Actualizar preguntas y/o comentarios</h2>
         <button type="button" class="icon-btn" aria-label="Cerrar" ${isSubmitting ? 'disabled' : ''} data-action="close-modal">${ICONS.close}</button>
       </div>
       <p style="margin:0;font-size:13px;color:var(--on-surface-variant);">
-        Selecciona el archivo <code>comments.json</code> para <strong>${escapeHtml(p.examTitle || 'este examen')}</strong>.
+        Sube uno, dos o los tres archivos JSON para <strong>${escapeHtml(p.examTitle || 'este examen')}</strong>. La rama de la Pull Request se ajusta automáticamente según lo que actualices.
       </p>
-      ${p.alreadyHasComments
-        ? `
-          <div class="notice-box tertiary">
-            <span style="flex-shrink:0;">${ICONS.info}</span>
-            <span>Este examen ya tiene comentarios cargados. Si los añades sin enviar PR se guardarán únicamente en local en este navegador para no entrar en conflicto con los compartidos.</span>
-          </div>
-        `
-        : ''}
+      <div class="notice-box tertiary">
+        <span style="flex-shrink:0;">${ICONS.info}</span>
+        <span>${p.alreadyHasComments
+          ? 'Aviso: los archivos que subas reemplazarán la versión existente. Si desactivas la PR, solo se guardarán en local en este navegador.'
+          : 'Aviso: si actualizas sin enviar PR, los cambios solo se verán en local en este navegador.'}</span>
+      </div>
       <div style="display:flex;flex-direction:column;gap:10px;">
-        <label for="pick-modal-comments" class="file-picker-btn ${p.commentsText ? 'loaded' : ''}">
-          <span>${p.commentsName ? `${escapeHtml(p.commentsName)} ✓` : 'Seleccionar comments.json *'}</span>
-          ${ICONS.forum}
-        </label>
-        <input id="pick-modal-comments" type="file" accept=".json,.txt,application/json,text/plain" class="sr-only-file" data-file-action="import-comments-modal-file" ${isSubmitting || isSuccess ? 'disabled' : ''} />
+        ${renderOptionalPickerRow({
+          inputId: 'pick-update-en',
+          field: 'questionsEn',
+          loadedName: p.questionsEnName,
+          defaultLabel: '1. Preguntas en inglés (questions_en.json)',
+          iconHtml: ICONS.upload,
+        })}
+        <input id="pick-update-en" type="file" accept=".json,application/json" class="sr-only-file" data-file-action="import-update-file" data-field="questionsEn" ${isSubmitting || isSuccess ? 'disabled' : ''} />
+
+        ${renderOptionalPickerRow({
+          inputId: 'pick-update-es',
+          field: 'questionsEs',
+          loadedName: p.questionsEsName,
+          defaultLabel: '2. Preguntas en castellano (questions_es.json)',
+          iconHtml: ICONS.translate,
+        })}
+        <input id="pick-update-es" type="file" accept=".json,application/json" class="sr-only-file" data-file-action="import-update-file" data-field="questionsEs" ${isSubmitting || isSuccess ? 'disabled' : ''} />
+
+        ${renderOptionalPickerRow({
+          inputId: 'pick-update-comments',
+          field: 'comments',
+          loadedName: p.commentsName,
+          defaultLabel: '3. Comentarios (comments.json)',
+          iconHtml: ICONS.forum,
+        })}
+        <input id="pick-update-comments" type="file" accept=".json,.txt,application/json,text/plain" class="sr-only-file" data-file-action="import-update-file" data-field="comments" ${isSubmitting || isSuccess ? 'disabled' : ''} />
 
         ${renderInlinePrSection({
           sendPr: Boolean(p.sendPr),
-          branchName: branchValue,
-          defaultBranchSeed: defaultBranch,
+          autoBranchName: autoBranch,
           tokenValue: p.githubToken || '',
           isSubmitting: isSubmitting || isSuccess,
-          localOnlyNotice: 'Solo local: si no envías la PR, los comentarios que subas solo se verán en local en este navegador.',
+          localOnlyNotice: 'Solo local: si no envías la PR, los archivos que actualices solo se verán en local en este navegador.',
         })}
       </div>
 
@@ -3141,7 +3428,7 @@ function renderModal() {
           ? `<button type="button" class="btn btn-primary" data-action="close-modal">Listo</button>`
           : `
             <button type="button" class="btn btn-text" ${isSubmitting ? 'disabled' : ''} data-action="close-modal">Cancelar</button>
-            <button type="button" class="btn btn-primary" ${isSubmitting || !p.commentsText ? 'disabled' : ''} data-action="submit-import-comments">${p.sendPr ? 'Añadir y enviar PR' : 'Añadir solo en local'}</button>
+            <button type="button" class="btn btn-primary" ${isSubmitting || !hasAnyFile ? 'disabled' : ''} data-action="submit-import-comments">${p.sendPr ? 'Actualizar y enviar PR' : 'Actualizar solo en local'}</button>
           `}
       </div>
     `;
@@ -3160,7 +3447,7 @@ function renderModal() {
   } else if (state.modal === 'share_exam_pr') {
     const p = state.modalPayload || {};
     const entry = p.entry || {};
-    const cleanBranch = sanitizeBranchName(p.branchName || entry.title || entry.id);
+    const autoBranch = getSharePrBranchName(entry);
     const isSubmitting = Boolean(p.submitting);
     contentHtml = `
       <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
@@ -3171,15 +3458,11 @@ function renderModal() {
         Crea automáticamente una rama para <strong>${escapeHtml(entry.title)}</strong> y abre una Pull Request hacia <code>main</code> pendiente de validación (actualiza <code>docs/</code>, Android y <code>catalog.json</code>).
       </p>
       <div style="display:flex;flex-direction:column;gap:10px;">
-        <div>
-          <label for="pr-branch-input" style="display:block;font-size:12px;color:var(--on-surface-variant);margin-bottom:4px;">Nombre de la rama *</label>
-          <input id="pr-branch-input" type="text" maxlength="60" class="text-input" value="${escapeHtml(p.branchName || '')}" ${isSubmitting ? 'disabled' : ''} />
-          <div id="pr-branch-preview" style="font-size:11.5px;color:var(--on-surface-variant);margin-top:4px;">Rama final: <code>${escapeHtml(cleanBranch)}</code> → <code>main</code></div>
-        </div>
+        ${renderAutoBranchPreviewHtml(autoBranch)}
         <div>
           <label for="pr-token-input" style="display:block;font-size:12px;color:var(--on-surface-variant);margin-bottom:4px;">Token personal GitHub (PAT) *</label>
           <input id="pr-token-input" type="password" autocomplete="off" class="text-input" placeholder="github_pat_… o ghp_…" value="${escapeHtml(p.githubToken || '')}" ${isSubmitting ? 'disabled' : ''} />
-          <div style="font-size:11.5px;color:var(--on-surface-variant);margin-top:4px;">Permisos: Contents (Read &amp; write) y Pull requests (Read &amp; write). Solo se usa en memoria y nunca se guarda.</div>
+          ${renderPatPrivacyNoticeHtml()}
         </div>
       </div>
 
@@ -3338,7 +3621,6 @@ document.addEventListener('click', async (e) => {
         state.modal = 'share_exam_pr';
         state.modalPayload = {
           entry: ex,
-          branchName: sanitizeBranchName(ex.title || ex.id),
           githubToken: '',
           submitting: false,
           statusText: '',
@@ -3358,11 +3640,11 @@ document.addEventListener('click', async (e) => {
     case 'request-import-comments': {
       const examId = target.dataset.examId || state.selectedExamId || DEFAULT_EXAM_ID;
       const entry = getAllExams().find((item) => item.id === examId);
-      const hasOverride = Boolean(state.commentOverrides[examId]);
+      const ov = getExamOverrides(examId);
       const alreadyHasComments = Boolean(
         entry?.commentsPath ||
         entry?.hasCommentsFile ||
-        hasOverride ||
+        ov.comments ||
         (state.selectedExamId === examId && state.commentsByQuestion.size > 0)
       );
       state.modal = 'import_comments';
@@ -3370,11 +3652,13 @@ document.addEventListener('click', async (e) => {
         examId,
         examTitle: entry?.title || examId,
         alreadyHasComments,
+        questionsEnText: '',
+        questionsEnName: '',
+        questionsEsText: '',
+        questionsEsName: '',
         commentsText: '',
         commentsName: '',
         sendPr: true,
-        branchName: sanitizeBranchName(entry?.title || examId),
-        branchEdited: false,
         githubToken: '',
         submitting: false,
         statusText: '',
@@ -3382,6 +3666,25 @@ document.addEventListener('click', async (e) => {
         result: null,
       };
       renderModal();
+      break;
+    }
+    case 'clear-update-field': {
+      const field = target.dataset.field;
+      if (state.modal === 'import_comments' && state.modalPayload) {
+        syncPrDraftFieldsFromDom();
+        if (field === 'questionsEn') {
+          state.modalPayload.questionsEnText = '';
+          state.modalPayload.questionsEnName = '';
+        } else if (field === 'questionsEs') {
+          state.modalPayload.questionsEsText = '';
+          state.modalPayload.questionsEsName = '';
+        } else if (field === 'comments') {
+          state.modalPayload.commentsText = '';
+          state.modalPayload.commentsName = '';
+        }
+        state.modalPayload.error = '';
+        renderModal();
+      }
       break;
     }
     case 'submit-import-comments':
@@ -3676,12 +3979,22 @@ document.addEventListener('change', async (e) => {
   const target = e.target;
   const fileAction = target?.dataset?.fileAction;
 
-  if (fileAction === 'import-comments-modal-file') {
+  if (fileAction === 'import-update-file') {
     const file = target.files?.[0];
+    const field = target.dataset.field;
     if (file && state.modalPayload) {
       syncPrDraftFieldsFromDom();
-      state.modalPayload.commentsText = await file.text();
-      state.modalPayload.commentsName = file.name;
+      const text = await file.text();
+      if (field === 'questionsEn') {
+        state.modalPayload.questionsEnText = text;
+        state.modalPayload.questionsEnName = file.name;
+      } else if (field === 'questionsEs') {
+        state.modalPayload.questionsEsText = text;
+        state.modalPayload.questionsEsName = file.name;
+      } else if (field === 'comments') {
+        state.modalPayload.commentsText = text;
+        state.modalPayload.commentsName = file.name;
+      }
       state.modalPayload.error = '';
       renderModal();
     }
@@ -3754,21 +4067,6 @@ document.addEventListener('input', (e) => {
       const eff = Math.min(req, Math.max(0, avail));
       btn.textContent = eff > 0 ? `Iniciar (${eff} preguntas)` : 'Sin preguntas disponibles';
     }
-  } else if (target?.id === 'pr-branch-input' && state.modalPayload) {
-    state.modalPayload.branchEdited = true;
-    state.modalPayload.branchName = target.value;
-    const preview = document.getElementById('pr-branch-preview');
-    if (preview) {
-      const fallbackSeed =
-        state.modalPayload.entry?.title ||
-        state.modalPayload.entry?.id ||
-        state.modalPayload.examTitle ||
-        state.modalPayload.title ||
-        state.modalPayload.shortCode ||
-        'nuevo-examen';
-      const clean = sanitizeBranchName(target.value || fallbackSeed);
-      preview.innerHTML = `Rama final: <code>${escapeHtml(clean)}</code> → <code>main</code>`;
-    }
   } else if (target?.id === 'pr-token-input' && state.modalPayload) {
     state.modalPayload.githubToken = target.value;
   } else if (
@@ -3778,15 +4076,11 @@ document.addEventListener('input', (e) => {
   ) {
     if (target.id === 'import-exam-title') state.modalPayload.title = target.value;
     if (target.id === 'import-exam-code') state.modalPayload.shortCode = target.value;
-    if (!state.modalPayload.branchEdited) {
-      const seed = state.modalPayload.title || state.modalPayload.shortCode || 'nuevo-examen';
-      const clean = sanitizeBranchName(seed);
-      const branchEl = document.getElementById('pr-branch-input');
-      const preview = document.getElementById('pr-branch-preview');
-      if (branchEl) branchEl.value = clean;
-      if (preview) {
-        preview.innerHTML = `Rama final: <code>${escapeHtml(clean)}</code> → <code>main</code>`;
-      }
+    const seed = state.modalPayload.title || state.modalPayload.shortCode || 'nuevo-examen';
+    const clean = buildExamBranchName(seed, { commentsOnly: false });
+    const previewCode = document.getElementById('pr-branch-preview-code');
+    if (previewCode) {
+      previewCode.textContent = clean;
     }
   }
 });

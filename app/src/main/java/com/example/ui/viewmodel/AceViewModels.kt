@@ -162,6 +162,31 @@ class ExamsHubViewModel(
         githubToken: String = "",
         onLocalOnlyDone: () -> Unit = {},
     ) {
+        importExamUpdates(
+            examId = examId,
+            questionsEnUri = null,
+            questionsEsUri = null,
+            commentsUri = uri,
+            sendPr = sendPr,
+            branchName = branchName,
+            githubToken = githubToken,
+            onLocalOnlyDone = onLocalOnlyDone,
+        )
+    }
+
+    fun importExamUpdates(
+        examId: String,
+        questionsEnUri: Uri?,
+        questionsEsUri: Uri?,
+        commentsUri: Uri?,
+        sendPr: Boolean = false,
+        branchName: String = "",
+        githubToken: String = "",
+        onLocalOnlyDone: () -> Unit = {},
+    ) {
+        val includeEn = questionsEnUri != null
+        val includeEs = questionsEsUri != null
+        val includeComments = commentsUri != null
         viewModelScope.launch {
             _isBusy.value = true
             _errorMessage.value = null
@@ -169,11 +194,16 @@ class ExamsHubViewModel(
             if (sendPr) {
                 _prSubmissionState.value = PrSubmissionState.Submitting
             }
-            val res = repository.importCommentsForExam(examId, uri)
+            val res = repository.importExamUpdates(
+                examId = examId,
+                questionsEnUri = questionsEnUri,
+                questionsEsUri = questionsEsUri,
+                commentsUri = commentsUri,
+            )
             if (res.isFailure) {
                 _isBusy.value = false
                 val msg = res.exceptionOrNull()?.localizedMessage
-                    ?: "El archivo comments.json no tiene un formato válido."
+                    ?: "Alguno de los archivos JSON seleccionados no tiene un formato válido."
                 if (sendPr) {
                     _prSubmissionState.value = PrSubmissionState.Error(msg)
                 } else {
@@ -181,11 +211,17 @@ class ExamsHubViewModel(
                 }
                 return@launch
             }
-            val count = res.getOrThrow()
+            val (_, _, commentsCount) = res.getOrThrow()
+            val updatedParts = listOfNotNull(
+                if (includeEn) "EN" else null,
+                if (includeEs) "ES" else null,
+                if (includeComments) "comentarios ($commentsCount preg.)" else null,
+            ).joinToString(" + ")
+
             if (!sendPr) {
                 _isBusy.value = false
                 _statusMessage.value =
-                    "Comentarios guardados solo en local ($count preguntas). Solo se verán en este dispositivo."
+                    "Actualización ($updatedParts) guardada solo en local. Solo se verá en este dispositivo."
                 onLocalOnlyDone()
                 return@launch
             }
@@ -194,6 +230,11 @@ class ExamsHubViewModel(
                 examId = examId,
                 branchName = branchName,
                 githubToken = githubToken,
+                isCommentsOnly = !includeEn && !includeEs && includeComments,
+                isNewExam = false,
+                includeQuestionsEn = includeEn,
+                includeQuestionsEs = includeEs,
+                includeComments = includeComments,
             )
             _isBusy.value = false
             prRes.onSuccess { prResult ->
@@ -202,7 +243,7 @@ class ExamsHubViewModel(
                     "PR #${prResult.pullRequestNumber} creada en rama '${prResult.branchName}'."
             }.onFailure { err ->
                 _prSubmissionState.value = PrSubmissionState.Error(
-                    "Comentarios guardados en local ($count preguntas), pero falló la PR: " +
+                    "Actualización ($updatedParts) guardada en local, pero falló la PR: " +
                         (err.localizedMessage ?: "revisa tu token de GitHub.")
                 )
             }
@@ -217,9 +258,9 @@ class ExamsHubViewModel(
             val res = repository.clearLocalCommentsOverride(examId)
             _isBusy.value = false
             res.onSuccess {
-                _statusMessage.value = "Comentarios locales eliminados para '$examId'."
+                _statusMessage.value = "Cambios locales eliminados para '$examId'."
             }.onFailure { err ->
-                _errorMessage.value = err.localizedMessage ?: "No se pudieron restablecer los comentarios."
+                _errorMessage.value = err.localizedMessage ?: "No se pudieron restablecer los archivos locales."
             }
         }
     }
@@ -275,9 +316,16 @@ class ExamsHubViewModel(
 
             val prRes = repository.submitExamPullRequest(
                 examId = entry.id,
-                branchName = branchName.ifBlank { entry.title },
+                branchName = branchName.ifBlank {
+                    GitHubExamContributor.buildBranchName(entry.title.ifBlank { entry.id }, isCommentsOnly = false)
+                },
                 githubToken = githubToken,
                 entryOverride = entry,
+                isCommentsOnly = false,
+                isNewExam = true,
+                includeQuestionsEn = true,
+                includeQuestionsEs = questionsEsUri != null,
+                includeComments = commentsUri != null,
             )
             _isBusy.value = false
             prRes.onSuccess { prResult ->
@@ -307,10 +355,18 @@ class ExamsHubViewModel(
     ) {
         viewModelScope.launch {
             _prSubmissionState.value = PrSubmissionState.Submitting
+            val targetEntry = uiState.value.exams.firstOrNull { it.entry.id == examId }?.entry
+            val isNewExam = targetEntry?.isCustom == true
+            val (includeEn, includeEs, includeComments) = resolveShareFlags(targetEntry)
             val res = repository.submitExamPullRequest(
                 examId = examId,
                 branchName = branchName,
                 githubToken = token,
+                isCommentsOnly = !isNewExam && !includeEn && !includeEs && includeComments,
+                isNewExam = isNewExam,
+                includeQuestionsEn = includeEn,
+                includeQuestionsEs = includeEs,
+                includeComments = includeComments,
             )
             res.onSuccess { prResult ->
                 _prSubmissionState.value = PrSubmissionState.Success(prResult)
@@ -332,7 +388,15 @@ class ExamsHubViewModel(
         viewModelScope.launch {
             _isBusy.value = true
             _errorMessage.value = null
-            val res = repository.exportExamPrZip(examId, branchName)
+            val targetEntry = uiState.value.exams.firstOrNull { it.entry.id == examId }?.entry
+            val (includeEn, includeEs, includeComments) = resolveShareFlags(targetEntry)
+            val res = repository.exportExamPrZip(
+                examId = examId,
+                branchName = branchName,
+                includeQuestionsEn = includeEn,
+                includeQuestionsEs = includeEs,
+                includeComments = includeComments,
+            )
             _isBusy.value = false
             res.onSuccess { file ->
                 onReady(file)
@@ -340,6 +404,29 @@ class ExamsHubViewModel(
                 _errorMessage.value =
                     err.localizedMessage ?: "No se pudo generar el ZIP para la Pull Request."
             }
+        }
+    }
+
+    private fun resolveShareFlags(entry: ExamCatalogEntry?): Triple<Boolean, Boolean, Boolean> {
+        if (entry == null) return Triple(false, false, true)
+        if (entry.isCustom) {
+            return Triple(
+                true,
+                entry.hasSecondaryLanguage,
+                !entry.commentsPath.isNullOrBlank() || entry.hasImportedCommentsOverride,
+            )
+        }
+        val anyOverride = entry.hasLocalQuestionsOverride ||
+            entry.hasLocalQuestionsEsOverride ||
+            entry.hasImportedCommentsOverride
+        return if (anyOverride) {
+            Triple(
+                entry.hasLocalQuestionsOverride,
+                entry.hasLocalQuestionsEsOverride,
+                entry.hasImportedCommentsOverride,
+            )
+        } else {
+            Triple(false, false, true)
         }
     }
 
@@ -373,6 +460,7 @@ data class HomeUiState(
     val openTranslationReportsCount: Int = 0,
     val loadedCommentsQuestionCount: Int = 0,
     val hasImportedCommentsOverride: Boolean = false,
+    val hasLocalQuestionOverrides: Boolean = false,
     val commentsStatusMessage: String? = null,
     val syncStatus: SyncStatusState = SyncStatusState.Idle,
     val prSubmissionState: PrSubmissionState = PrSubmissionState.Idle,
@@ -449,6 +537,9 @@ class HomeViewModel(
             openTranslationReportsCount = openReports,
             loadedCommentsQuestionCount = bankSnap.commentsQuestionCount,
             hasImportedCommentsOverride = bankSnap.hasImportedCommentsOverride,
+            hasLocalQuestionOverrides = bankSnap.activeExam?.let {
+                !it.isCustom && (it.hasLocalQuestionsOverride || it.hasLocalQuestionsEsOverride)
+            } == true,
             commentsStatusMessage = progSnap.commentsStatusMessage,
             syncStatus = progSnap.syncStatus,
             prSubmissionState = progSnap.prSubmissionState,
@@ -491,15 +582,43 @@ class HomeViewModel(
         githubToken: String = "",
         onLocalOnlyDone: () -> Unit = {},
     ) {
+        importExamUpdatesForActiveExam(
+            questionsEnUri = null,
+            questionsEsUri = null,
+            commentsUri = uri,
+            sendPr = sendPr,
+            branchName = branchName,
+            githubToken = githubToken,
+            onLocalOnlyDone = onLocalOnlyDone,
+        )
+    }
+
+    fun importExamUpdatesForActiveExam(
+        questionsEnUri: Uri?,
+        questionsEsUri: Uri?,
+        commentsUri: Uri?,
+        sendPr: Boolean = false,
+        branchName: String = "",
+        githubToken: String = "",
+        onLocalOnlyDone: () -> Unit = {},
+    ) {
         val examId = repository.selectedExamId.value ?: AceRepository.DEFAULT_EXAM_ID
+        val includeEn = questionsEnUri != null
+        val includeEs = questionsEsUri != null
+        val includeComments = commentsUri != null
         viewModelScope.launch {
             _commentsStatusMessage.value = null
             if (sendPr) {
                 _prSubmissionState.value = PrSubmissionState.Submitting
             }
-            val result = repository.importCommentsForExam(examId, uri)
+            val result = repository.importExamUpdates(
+                examId = examId,
+                questionsEnUri = questionsEnUri,
+                questionsEsUri = questionsEsUri,
+                commentsUri = commentsUri,
+            )
             if (result.isFailure) {
-                val msg = "Error al leer comments.json: ${result.exceptionOrNull()?.localizedMessage ?: "formato inválido"}"
+                val msg = result.exceptionOrNull()?.localizedMessage ?: "Alguno de los archivos JSON es inválido."
                 if (sendPr) {
                     _prSubmissionState.value = PrSubmissionState.Error(msg)
                 } else {
@@ -507,10 +626,16 @@ class HomeViewModel(
                 }
                 return@launch
             }
-            val count = result.getOrThrow()
+            val (_, _, commentsCount) = result.getOrThrow()
+            val updatedParts = listOfNotNull(
+                if (includeEn) "EN" else null,
+                if (includeEs) "ES" else null,
+                if (includeComments) "comentarios ($commentsCount preg.)" else null,
+            ).joinToString(" + ")
+
             if (!sendPr) {
                 _commentsStatusMessage.value =
-                    "Comentarios guardados solo en local ($count preguntas). Solo se verán en este dispositivo."
+                    "Actualización ($updatedParts) guardada solo en local. Solo se verá en este dispositivo."
                 onLocalOnlyDone()
                 return@launch
             }
@@ -519,6 +644,11 @@ class HomeViewModel(
                 examId = examId,
                 branchName = branchName,
                 githubToken = githubToken,
+                isCommentsOnly = !includeEn && !includeEs && includeComments,
+                isNewExam = false,
+                includeQuestionsEn = includeEn,
+                includeQuestionsEs = includeEs,
+                includeComments = includeComments,
             )
             prRes.onSuccess { prResult ->
                 _prSubmissionState.value = PrSubmissionState.Success(prResult)
@@ -526,7 +656,7 @@ class HomeViewModel(
                     "PR #${prResult.pullRequestNumber} creada en rama '${prResult.branchName}'."
             }.onFailure { err ->
                 _prSubmissionState.value = PrSubmissionState.Error(
-                    "Comentarios guardados en local ($count preguntas), pero falló la PR: " +
+                    "Actualización ($updatedParts) guardada en local, pero falló la PR: " +
                         (err.localizedMessage ?: "revisa tu token de GitHub.")
                 )
             }
@@ -542,7 +672,7 @@ class HomeViewModel(
         viewModelScope.launch {
             _commentsStatusMessage.value = null
             repository.clearLocalCommentsOverride(examId)
-            _commentsStatusMessage.value = "Comentarios locales eliminados. Se usan los incluidos en el examen."
+            _commentsStatusMessage.value = "Cambios locales eliminados. Se usan los archivos incluidos."
         }
     }
 

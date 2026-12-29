@@ -16,9 +16,13 @@ data class ExamCatalogEntry(
     val commentsPath: String? = null,
     val isCustom: Boolean = false,
     val hasImportedCommentsOverride: Boolean = false,
+    val hasLocalQuestionsOverride: Boolean = false,
+    val hasLocalQuestionsEsOverride: Boolean = false,
 ) {
     val hasSecondaryLanguage: Boolean
-        get() = !questionsEsPath.isNullOrBlank() || !secondaryLanguage.isNullOrBlank()
+        get() = !questionsEsPath.isNullOrBlank() ||
+            !secondaryLanguage.isNullOrBlank() ||
+            hasLocalQuestionsEsOverride
 }
 
 @JsonClass(generateAdapter = true)

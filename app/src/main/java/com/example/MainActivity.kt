@@ -161,7 +161,7 @@ fun AceExamApp() {
                         }
                     }
                 },
-                onImportCommentsForExam = hubViewModel::importCommentsForExam,
+                onImportCommentsForExam = hubViewModel::importExamUpdates,
                 onClearLocalCommentsForExam = hubViewModel::clearLocalCommentsForExam,
                 onImportCustomExam = hubViewModel::importCustomExam,
                 onDeleteCustomExam = hubViewModel::deleteCustomExam,
@@ -200,7 +200,7 @@ fun AceExamApp() {
                 onOpenSyncSheet = {
                     showSyncSheet = true
                 },
-                onImportComments = homeViewModel::importCommentsForActiveExam,
+                onImportComments = homeViewModel::importExamUpdatesForActiveExam,
                 onResetPrSubmissionState = homeViewModel::resetPrSubmissionState,
                 onClearLocalComments = homeViewModel::clearLocalCommentsForActiveExam,
                 onClearCommentsStatus = homeViewModel::clearCommentsStatus,

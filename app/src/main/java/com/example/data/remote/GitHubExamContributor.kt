@@ -41,6 +41,11 @@ class GitHubExamContributor(
         branchNameInput: String,
         githubToken: String,
         targetBaseBranch: String = "main",
+        isCommentsOnly: Boolean = false,
+        isNewExam: Boolean = false,
+        includeQuestionsEn: Boolean? = null,
+        includeQuestionsEs: Boolean? = null,
+        includeComments: Boolean? = null,
     ): Result<GitHubPrResult> = withContext(Dispatchers.IO) {
         runCatching {
             val cleanToken = githubToken.trim()
@@ -49,7 +54,29 @@ class GitHubExamContributor(
             }
 
             val files = readExamFiles(entry)
-            val desiredBranch = sanitizeBranchName(branchNameInput.ifBlank { entry.title.ifBlank { entry.id } })
+            val effectiveEn = (includeQuestionsEn ?: (files.questionsJson.isNotBlank())) &&
+                files.questionsJson.isNotBlank()
+            val effectiveEs = (includeQuestionsEs ?: !files.questionsEsJson.isNullOrBlank()) &&
+                !files.questionsEsJson.isNullOrBlank()
+            val effectiveComments = (includeComments ?: !files.commentsJson.isNullOrBlank()) &&
+                !files.commentsJson.isNullOrBlank()
+
+            require(effectiveEn || effectiveEs || effectiveComments) {
+                "No hay archivos seleccionados para incluir en la Pull Request."
+            }
+
+            val desiredBranch = if (branchNameInput.isNotBlank()) {
+                sanitizeBranchName(branchNameInput)
+            } else if (isNewExam) {
+                buildBranchName(entry.title.ifBlank { entry.id }, isCommentsOnly = false)
+            } else {
+                buildBranchName(
+                    examTitleOrId = entry.title.ifBlank { entry.id },
+                    includeQuestionsEn = effectiveEn,
+                    includeQuestionsEs = effectiveEs,
+                    includeComments = effectiveComments,
+                )
+            }
 
             // 1. Identify authenticated GitHub user
             val userObj = apiRequestJson("GET", "/user", cleanToken)
@@ -65,7 +92,7 @@ class GitHubExamContributor(
             val baseBranch = resolveBaseBranch(FIXED_TARGET_REPO_SLUG, targetBaseBranch, repoDefaultBranch, cleanToken)
             val upstreamRef = apiRequestJson(
                 "GET",
-                "/repos/$FIXED_TARGET_REPO_SLUG/git/ref/heads/${urlEncode(baseBranch)}",
+                "/repos/$FIXED_TARGET_REPO_SLUG/git/ref/heads/${encodeRefPath(baseBranch)}",
                 cleanToken,
             )
             val baseCommitSha = upstreamRef.getJSONObject("object").getString("sha")
@@ -92,7 +119,6 @@ class GitHubExamContributor(
                 )
                 pushRepoSlug = forkObj.optString("full_name").ifBlank { "$userLogin/$FIXED_TARGET_REPO_NAME" }
 
-                // Poll briefly until GitHub finishes initializing the fork's git refs
                 var forkRefReady = false
                 var attempts = 0
                 while (!forkRefReady && attempts < 10) {
@@ -100,7 +126,7 @@ class GitHubExamContributor(
                     val refAttempt = runCatching {
                         apiRequestJson(
                             "GET",
-                            "/repos/$pushRepoSlug/git/ref/heads/${urlEncode(baseBranch)}",
+                            "/repos/$pushRepoSlug/git/ref/heads/${encodeRefPath(baseBranch)}",
                             cleanToken,
                         )
                     }.getOrNull()
@@ -137,32 +163,47 @@ class GitHubExamContributor(
                 cleanToken,
             )
 
-            val updatedWebCatalog = mergeCatalogJson(upstreamWebCatalog, entry, isWeb = true)
-            val updatedAndroidCatalog = mergeCatalogJson(upstreamAndroidCatalog, entry, isWeb = false)
+            val updatedWebCatalog = mergeCatalogJson(
+                existingCatalogJson = upstreamWebCatalog,
+                entry = entry,
+                isWeb = true,
+                includeEs = effectiveEs,
+                includeComments = effectiveComments,
+            )
+            val updatedAndroidCatalog = mergeCatalogJson(
+                existingCatalogJson = upstreamAndroidCatalog,
+                entry = entry,
+                isWeb = false,
+                includeEs = effectiveEs,
+                includeComments = effectiveComments,
+            )
 
-            // 5. Upload unique blobs once (shared between docs/ and app/src/main/assets/)
-            val questionsBlobSha = createBlob(pushRepoSlug, files.questionsJson, cleanToken)
-            val questionsEsBlobSha = files.questionsEsJson?.let { createBlob(pushRepoSlug, it, cleanToken) }
-            val commentsBlobSha = files.commentsJson?.let { createBlob(pushRepoSlug, it, cleanToken) }
-            val webCatalogBlobSha = createBlob(pushRepoSlug, updatedWebCatalog, cleanToken)
-            val androidCatalogBlobSha = createBlob(pushRepoSlug, updatedAndroidCatalog, cleanToken)
-
-            // 6. Build atomic tree with both GitHub Pages (docs/) and Android assets
+            // 5. Upload selected unique blobs and build atomic tree
             val treeArray = JSONArray().apply {
-                put(treeBlob("docs/exams/${entry.id}/questions_en.json", questionsBlobSha))
-                put(treeBlob("app/src/main/assets/exams/${entry.id}/questions_en.json", questionsBlobSha))
-
-                if (questionsEsBlobSha != null) {
+                if (effectiveEn) {
+                    val questionsBlobSha = createBlob(pushRepoSlug, files.questionsJson, cleanToken)
+                    put(treeBlob("docs/exams/${entry.id}/questions_en.json", questionsBlobSha))
+                    put(treeBlob("app/src/main/assets/exams/${entry.id}/questions_en.json", questionsBlobSha))
+                }
+                if (effectiveEs) {
+                    val questionsEsBlobSha = createBlob(pushRepoSlug, files.questionsEsJson!!, cleanToken)
                     put(treeBlob("docs/exams/${entry.id}/questions_es.json", questionsEsBlobSha))
                     put(treeBlob("app/src/main/assets/exams/${entry.id}/questions_es.json", questionsEsBlobSha))
                 }
-                if (commentsBlobSha != null) {
+                if (effectiveComments) {
+                    val commentsBlobSha = createBlob(pushRepoSlug, files.commentsJson!!, cleanToken)
                     put(treeBlob("docs/exams/${entry.id}/comments.json", commentsBlobSha))
                     put(treeBlob("app/src/main/assets/exams/${entry.id}/comments.json", commentsBlobSha))
                 }
 
-                put(treeBlob("docs/exams/catalog.json", webCatalogBlobSha))
-                put(treeBlob("app/src/main/assets/exams/catalog.json", androidCatalogBlobSha))
+                if (upstreamWebCatalog != updatedWebCatalog) {
+                    val webCatalogBlobSha = createBlob(pushRepoSlug, updatedWebCatalog, cleanToken)
+                    put(treeBlob("docs/exams/catalog.json", webCatalogBlobSha))
+                }
+                if (upstreamAndroidCatalog != updatedAndroidCatalog) {
+                    val androidCatalogBlobSha = createBlob(pushRepoSlug, updatedAndroidCatalog, cleanToken)
+                    put(treeBlob("app/src/main/assets/exams/catalog.json", androidCatalogBlobSha))
+                }
             }
 
             val treeObj = apiRequestJson(
@@ -175,30 +216,61 @@ class GitHubExamContributor(
             )
             val newTreeSha = treeObj.getString("sha")
 
-            // 7. Create atomic commit
+            // 6. Create atomic commit
+            val partsLabel = buildList {
+                if (effectiveEn) add("EN")
+                if (effectiveEs) add("ES")
+                if (effectiveComments) add("comentarios")
+            }.joinToString(" + ")
+
+            val shortCodeUpper = entry.shortCode.ifBlank { entry.id.uppercase() }
+            val commitMessage = if (isNewExam) {
+                "feat(exam): añadir examen ${entry.title} ($shortCodeUpper)"
+            } else {
+                "feat(exam): actualizar $partsLabel en ${entry.title} ($shortCodeUpper)"
+            }
             val commitObj = apiRequestJson(
                 "POST",
                 "/repos/$pushRepoSlug/git/commits",
                 cleanToken,
                 JSONObject()
-                    .put("message", "feat(exam): añadir examen ${entry.title} (${entry.shortCode})")
+                    .put("message", commitMessage)
                     .put("tree", newTreeSha)
                     .put("parents", JSONArray().put(pushBaseCommitSha)),
             )
             val newCommitSha = commitObj.getString("sha")
 
-            // 8. Create branch ref named after the exam (with conflict-safe suffix if needed)
-            val finalBranch = createUniqueBranchRef(pushRepoSlug, desiredBranch, newCommitSha, cleanToken)
+            // 7. Create branch ref (with automatic sequential suffix if it already exists)
+            val finalBranch = createUniqueBranchRef(
+                pushRepoSlug = pushRepoSlug,
+                desiredBranch = desiredBranch,
+                commitSha = newCommitSha,
+                token = cleanToken,
+                upstreamSlug = FIXED_TARGET_REPO_SLUG,
+            )
 
-            // 9. Open Pull Request into main
+            // 8. Open Pull Request into main
             val prHead = if (usedFork) "$userLogin:$finalBranch" else finalBranch
-            val prBody = buildPrDescription(entry, files, finalBranch)
+            val prTitle = if (isNewExam) {
+                "Nuevo examen: ${entry.title} ($shortCodeUpper)"
+            } else {
+                "Actualización ($shortCodeUpper · $partsLabel): ${entry.title}"
+            }
+            val prBody = buildPrDescription(
+                entry = entry,
+                branchName = finalBranch,
+                baseBranch = baseBranch,
+                isNewExam = isNewExam,
+                includeEn = effectiveEn,
+                includeEs = effectiveEs,
+                includeComments = effectiveComments,
+            )
             val prObj = apiRequestJson(
                 "POST",
                 "/repos/$FIXED_TARGET_REPO_SLUG/pulls",
                 cleanToken,
                 JSONObject()
-                    .put("title", "Nuevo examen: ${entry.title} (${entry.shortCode})")
+                    .put("title", prTitle)
                     .put("head", prHead)
                     .put("base", baseBranch)
                     .put("body", prBody),
@@ -216,16 +288,47 @@ class GitHubExamContributor(
     suspend fun exportPrBundleZip(
         entry: ExamCatalogEntry,
         branchNameInput: String,
+        includeQuestionsEn: Boolean? = null,
+        includeQuestionsEs: Boolean? = null,
+        includeComments: Boolean? = null,
     ): Result<File> = withContext(Dispatchers.IO) {
         runCatching {
             val files = readExamFiles(entry)
-            val branchName = sanitizeBranchName(branchNameInput.ifBlank { entry.title.ifBlank { entry.id } })
+            val effectiveEn = (includeQuestionsEn ?: files.questionsJson.isNotBlank()) &&
+                files.questionsJson.isNotBlank()
+            val effectiveEs = (includeQuestionsEs ?: !files.questionsEsJson.isNullOrBlank()) &&
+                !files.questionsEsJson.isNullOrBlank()
+            val effectiveComments = (includeComments ?: !files.commentsJson.isNullOrBlank()) &&
+                !files.commentsJson.isNullOrBlank()
+
+            val branchName = sanitizeBranchName(
+                branchNameInput.ifBlank {
+                    buildBranchName(
+                        entry.title.ifBlank { entry.id },
+                        includeQuestionsEn = effectiveEn,
+                        includeQuestionsEs = effectiveEs,
+                        includeComments = effectiveComments,
+                    )
+                }
+            )
 
             val bundledCatalog = runCatching {
                 context.assets.open("exams/catalog.json").bufferedReader().use { it.readText() }
             }.getOrNull()
-            val mergedAndroidCatalog = mergeCatalogJson(bundledCatalog, entry, isWeb = false)
-            val mergedWebCatalog = mergeCatalogJson(bundledCatalog, entry, isWeb = true)
+            val mergedAndroidCatalog = mergeCatalogJson(
+                bundledCatalog,
+                entry,
+                isWeb = false,
+                includeEs = effectiveEs,
+                includeComments = effectiveComments,
+            )
+            val mergedWebCatalog = mergeCatalogJson(
+                bundledCatalog,
+                entry,
+                isWeb = true,
+                includeEs = effectiveEs,
+                includeComments = effectiveComments,
+            )
 
             val exportsDir = File(context.cacheDir, "exports").apply { mkdirs() }
             val zipFile = File(exportsDir, "${entry.id}_pr_bundle.zip")
@@ -237,15 +340,16 @@ class GitHubExamContributor(
                     zos.closeEntry()
                 }
 
-                putText("docs/exams/${entry.id}/questions_en.json", files.questionsJson)
-                putText("app/src/main/assets/exams/${entry.id}/questions_en.json", files.questionsJson)
-
-                if (!files.questionsEsJson.isNullOrBlank()) {
-                    putText("docs/exams/${entry.id}/questions_es.json", files.questionsEsJson)
+                if (effectiveEn) {
+                    putText("docs/exams/${entry.id}/questions_en.json", files.questionsJson)
+                    putText("app/src/main/assets/exams/${entry.id}/questions_en.json", files.questionsJson)
+                }
+                if (effectiveEs) {
+                    putText("docs/exams/${entry.id}/questions_es.json", files.questionsEsJson!!)
                     putText("app/src/main/assets/exams/${entry.id}/questions_es.json", files.questionsEsJson)
                 }
-                if (!files.commentsJson.isNullOrBlank()) {
-                    putText("docs/exams/${entry.id}/comments.json", files.commentsJson)
+                if (effectiveComments) {
+                    putText("docs/exams/${entry.id}/comments.json", files.commentsJson!!)
                     putText("app/src/main/assets/exams/${entry.id}/comments.json", files.commentsJson)
                 }
 
@@ -262,7 +366,7 @@ class GitHubExamContributor(
                         appendLine("git checkout -b $branchName")
                         appendLine("# Copia las carpetas docs/ y app/ de este ZIP en la raíz del repositorio")
                         appendLine("git add docs/exams app/src/main/assets/exams")
-                        appendLine("git commit -m \"feat(exam): añadir examen ${entry.title}\"")
+                        appendLine("git commit -m \"feat(exam): actualizar ${entry.title}\"")
                         appendLine("git push -u origin $branchName")
                         appendLine("```")
                     },
@@ -273,20 +377,19 @@ class GitHubExamContributor(
     }
 
     private fun readExamFiles(entry: ExamCatalogEntry): ExamContributionFiles {
-        val questionsJson = if (entry.isCustom) {
-            val file = loader.importedQuestionsFile(entry.id)
-            require(file.exists()) { "No se encontró questions.json para '${entry.title}'." }
-            file.readText()
-        } else {
-            context.assets.open(entry.questionsPath).bufferedReader().use { it.readText() }
+        val localQuestions = loader.importedQuestionsFile(entry.id).takeIf { it.exists() }?.readText()
+        val questionsJson = when {
+            !localQuestions.isNullOrBlank() -> localQuestions
+            entry.isCustom -> error("No se encontró questions.json para '${entry.title}'.")
+            else -> context.assets.open(entry.questionsPath).bufferedReader().use { it.readText() }
         }
 
-        val questionsEsJson = if (entry.isCustom) {
-            loader.importedQuestionsEsFile(entry.id).takeIf { it.exists() }?.readText()
-        } else {
-            entry.questionsEsPath?.let { path ->
-                runCatching { context.assets.open(path).bufferedReader().use { it.readText() } }.getOrNull()
-            }
+        val localQuestionsEs = loader.importedQuestionsEsFile(entry.id).takeIf { it.exists() }?.readText()
+        val questionsEsJson = when {
+            !localQuestionsEs.isNullOrBlank() -> localQuestionsEs
+            !entry.isCustom && !entry.questionsEsPath.isNullOrBlank() ->
+                runCatching { context.assets.open(entry.questionsEsPath).bufferedReader().use { it.readText() } }.getOrNull()
+            else -> null
         }
 
         val commentsJson = run {
@@ -314,7 +417,7 @@ class GitHubExamContributor(
         token: String,
     ): String {
         val hasPreferred = runCatching {
-            apiRequestJson("GET", "/repos/$fullSlug/git/ref/heads/${urlEncode(preferred)}", token)
+            apiRequestJson("GET", "/repos/$fullSlug/branches/${encodeRefPath(preferred)}", token)
         }.isSuccess
         return if (hasPreferred) preferred else repoDefault
     }
@@ -349,21 +452,66 @@ class GitHubExamContributor(
         return obj.getString("sha")
     }
 
-    private fun createUniqueBranchRef(
+    private fun fetchMatchingBranchNames(
         fullSlug: String,
+        desiredBranch: String,
+        token: String,
+    ): MutableSet<String> {
+        val found = mutableSetOf<String>()
+        runCatching {
+            val rawText = apiRequestRaw(
+                "GET",
+                "/repos/$fullSlug/git/matching-refs/heads/${encodeRefPath(desiredBranch)}",
+                token,
+            ).trim()
+            if (rawText.startsWith("[")) {
+                val arr = JSONArray(rawText)
+                for (i in 0 until arr.length()) {
+                    val ref = arr.optJSONObject(i)?.optString("ref").orEmpty()
+                    if (ref.startsWith("refs/heads/")) {
+                        found.add(ref.removePrefix("refs/heads/"))
+                    }
+                }
+            } else if (rawText.startsWith("{")) {
+                val ref = JSONObject(rawText).optString("ref")
+                if (ref.startsWith("refs/heads/")) {
+                    found.add(ref.removePrefix("refs/heads/"))
+                }
+            }
+        }
+        return found
+    }
+
+    private fun doesExactBranchExist(
+        fullSlug: String,
+        candidate: String,
+        token: String,
+    ): Boolean = runCatching {
+        apiRequestJson("GET", "/repos/$fullSlug/branches/${encodeRefPath(candidate)}", token)
+    }.isSuccess
+
+    private fun createUniqueBranchRef(
+        pushRepoSlug: String,
         desiredBranch: String,
         commitSha: String,
         token: String,
+        upstreamSlug: String = FIXED_TARGET_REPO_SLUG,
     ): String {
-        var candidate = desiredBranch
-        for (attempt in 1..6) {
-            val exists = runCatching {
-                apiRequestJson("GET", "/repos/$fullSlug/git/ref/heads/${urlEncode(candidate)}", token)
-            }.isSuccess
-            if (!exists) {
+        val existingSet = fetchMatchingBranchNames(pushRepoSlug, desiredBranch, token)
+        if (upstreamSlug != pushRepoSlug) {
+            existingSet.addAll(fetchMatchingBranchNames(upstreamSlug, desiredBranch, token))
+        }
+
+        var candidate = resolveNextSequentialBranch(desiredBranch, existingSet)
+        for (attempt in 2..30) {
+            val existsInPush = doesExactBranchExist(pushRepoSlug, candidate, token)
+            val existsInUpstream = !existsInPush &&
+                upstreamSlug != pushRepoSlug &&
+                doesExactBranchExist(upstreamSlug, candidate, token)
+            if (!existsInPush && !existsInUpstream) {
                 apiRequestJson(
                     "POST",
-                    "/repos/$fullSlug/git/refs",
+                    "/repos/$pushRepoSlug/git/refs",
                     token,
                     JSONObject()
                         .put("ref", "refs/heads/$candidate")
@@ -371,12 +519,16 @@ class GitHubExamContributor(
                 )
                 return candidate
             }
-            candidate = "${desiredBranch.take(36)}-${attempt + 1}"
+            existingSet.add(candidate)
+            candidate = resolveNextSequentialBranch(desiredBranch, existingSet)
         }
-        val fallback = "${desiredBranch.take(30)}-${System.currentTimeMillis().toString().takeLast(5)}"
+        val fallback = appendSequentialBranchSuffix(
+            sanitizeBranchName(desiredBranch),
+            (System.currentTimeMillis() % 100_000L).toInt(),
+        )
         apiRequestJson(
             "POST",
-            "/repos/$fullSlug/git/refs",
+            "/repos/$pushRepoSlug/git/refs",
             token,
             JSONObject()
                 .put("ref", "refs/heads/$fallback")
@@ -394,20 +546,33 @@ class GitHubExamContributor(
 
     private fun buildPrDescription(
         entry: ExamCatalogEntry,
-        files: ExamContributionFiles,
         branchName: String,
+        baseBranch: String,
+        isNewExam: Boolean,
+        includeEn: Boolean,
+        includeEs: Boolean,
+        includeComments: Boolean,
     ): String = buildString {
-        appendLine("## Nuevo examen comunitario pendiente de validación")
+        appendLine(
+            if (isNewExam) {
+                "## Nuevo examen comunitario pendiente de validación"
+            } else {
+                "## Actualización comunitaria pendiente de validación"
+            }
+        )
         appendLine()
         appendLine("- **ID:** `${entry.id}`")
-        appendLine("- **Siglas:** `${entry.shortCode}`")
+        appendLine("- **Siglas:** `${entry.shortCode.ifBlank { entry.id.uppercase() }}`")
         appendLine("- **Título:** ${entry.title}")
-        appendLine("- **Proveedor:** ${entry.provider}")
-        appendLine("- **Rama:** `$branchName` -> `main`")
-        appendLine("- **Traducción ES:** ${if (!files.questionsEsJson.isNullOrBlank()) "Sí (`questions_es.json`)" else "No"}")
-        appendLine("- **Comentarios:** ${if (!files.commentsJson.isNullOrBlank()) "Sí (`comments.json`)" else "No"}")
+        appendLine("- **Proveedor:** ${entry.provider.ifBlank { "Comunidad" }}")
+        appendLine("- **Rama:** `$branchName` -> `$baseBranch`")
+        appendLine("- **Preguntas EN:** ${if (includeEn) "Actualizadas (`questions_en.json`)" else "Sin cambios"}")
+        appendLine("- **Preguntas ES:** ${if (includeEs) "Actualizadas (`questions_es.json`)" else "Sin cambios"}")
+        appendLine("- **Comentarios:** ${if (includeComments) "Actualizados (`comments.json`)" else "Sin cambios"}")
         appendLine()
-        appendLine("Al aprobar y hacer merge de esta PR en `main`, el examen quedará disponible automáticamente para todos en GitHub Pages y en la próxima compilación de Android.")
+        appendLine(
+            "Al aprobar y hacer merge de esta PR en `$baseBranch`, los cambios quedarán disponibles automáticamente para todos en GitHub Pages y en la próxima compilación de Android."
+        )
     }
 
     private fun apiRequestJson(
@@ -416,6 +581,16 @@ class GitHubExamContributor(
         token: String,
         body: JSONObject? = null,
     ): JSONObject {
+        val responseText = apiRequestRaw(method, endpoint, token, body)
+        return if (responseText.isBlank()) JSONObject() else JSONObject(responseText)
+    }
+
+    private fun apiRequestRaw(
+        method: String,
+        endpoint: String,
+        token: String,
+        body: JSONObject? = null,
+    ): String {
         val url = URL("https://api.github.com$endpoint")
         val conn = (url.openConnection() as HttpURLConnection).apply {
             requestMethod = method
@@ -445,11 +620,14 @@ class GitHubExamContributor(
                     ?: "HTTP $code en GitHub API"
                 throw IllegalStateException(errMsg)
             }
-            return if (responseText.isBlank()) JSONObject() else JSONObject(responseText)
+            return responseText
         } finally {
             conn.disconnect()
         }
     }
+
+    private fun encodeRefPath(branchName: String): String =
+        branchName.split("/").joinToString("/") { urlEncode(it) }
 
     private fun urlEncode(value: String): String = URLEncoder.encode(value, "UTF-8").replace("+", "%20")
 
@@ -458,44 +636,160 @@ class GitHubExamContributor(
         private const val FIXED_TARGET_REPO_NAME = "gcp-exam"
 
         private val DIACRITICS_REGEX = Regex("""\p{Mn}+""")
-        private val NON_BRANCH_CHARS = Regex("""[^a-z0-9_-]+""")
+        private val NON_BRANCH_CHARS = Regex("""[^a-z0-9-]+""")
         private val MULTI_DASH = Regex("""-{2,}""")
 
-        fun sanitizeBranchName(raw: String): String {
+        private val KNOWN_BRANCH_PREFIXES = listOf(
+            "eng-asks&comments",
+            "spa-asks&comments",
+            "comments",
+            "asks",
+            "eng-asks",
+            "spa-asks",
+        )
+
+        private fun sanitizeBranchSlug(raw: String, fallback: String = "nuevo-examen"): String {
             val normalized = Normalizer.normalize(raw.trim(), Normalizer.Form.NFD)
                 .replace(DIACRITICS_REGEX, "")
                 .lowercase()
-                .replace(Regex("""[\s./]+"""), "-")
+                .replace(Regex("""[\s._/]+"""), "-")
                 .replace(NON_BRANCH_CHARS, "-")
                 .replace(MULTI_DASH, "-")
-                .trim('-', '_')
-                .take(45)
-            return normalized.ifBlank { "nuevo-examen" }
+                .trim('-')
+                .take(50)
+                .trimEnd('-')
+            return normalized.ifBlank { fallback }
+        }
+
+        fun sanitizeBranchName(raw: String): String {
+            val trimmed = raw.trim()
+            val lower = trimmed.lowercase()
+            for (prefix in KNOWN_BRANCH_PREFIXES) {
+                if (lower.startsWith("$prefix/")) {
+                    val rest = trimmed.substring(prefix.length + 1)
+                    return "$prefix/${sanitizeBranchSlug(rest, "examen")}"
+                }
+            }
+            return sanitizeBranchSlug(trimmed, "nuevo-examen")
+        }
+
+        fun resolveUpdateBranchPrefix(
+            includeQuestionsEn: Boolean,
+            includeQuestionsEs: Boolean,
+            includeComments: Boolean,
+        ): String = when {
+            includeQuestionsEn && includeQuestionsEs && includeComments -> ""
+            !includeQuestionsEn && !includeQuestionsEs && includeComments -> "comments"
+            includeQuestionsEn && includeQuestionsEs && !includeComments -> "asks"
+            includeQuestionsEn && !includeQuestionsEs && !includeComments -> "eng-asks"
+            !includeQuestionsEn && includeQuestionsEs && !includeComments -> "spa-asks"
+            includeQuestionsEn && !includeQuestionsEs && includeComments -> "eng-asks&comments"
+            !includeQuestionsEn && includeQuestionsEs && includeComments -> "spa-asks&comments"
+            else -> "comments"
+        }
+
+        fun buildBranchName(
+            examTitleOrId: String,
+            isCommentsOnly: Boolean = false,
+            includeQuestionsEn: Boolean? = null,
+            includeQuestionsEs: Boolean? = null,
+            includeComments: Boolean? = null,
+        ): String {
+            if (includeQuestionsEn != null || includeQuestionsEs != null || includeComments != null) {
+                val prefix = resolveUpdateBranchPrefix(
+                    includeQuestionsEn = includeQuestionsEn == true,
+                    includeQuestionsEs = includeQuestionsEs == true,
+                    includeComments = includeComments == true,
+                )
+                val slug = sanitizeBranchSlug(
+                    examTitleOrId,
+                    if (prefix.isNotEmpty()) "examen" else "nuevo-examen",
+                )
+                return if (prefix.isNotEmpty()) "$prefix/$slug" else slug
+            }
+            val slug = sanitizeBranchSlug(
+                examTitleOrId,
+                if (isCommentsOnly) "examen" else "nuevo-examen",
+            )
+            return if (isCommentsOnly) "comments/$slug" else slug
+        }
+
+        fun appendSequentialBranchSuffix(baseBranch: String, sequenceNumber: Int): String {
+            if (sequenceNumber <= 1) return baseBranch
+            val suffix = "-$sequenceNumber"
+            val slashIdx = baseBranch.indexOf('/')
+            return if (slashIdx > 0) {
+                val prefix = baseBranch.substring(0, slashIdx)
+                val slug = baseBranch.substring(slashIdx + 1).take(48).trimEnd('-').ifBlank { "examen" }
+                "$prefix/$slug$suffix"
+            } else {
+                val slug = baseBranch.take(48).trimEnd('-').ifBlank { "nuevo-examen" }
+                "$slug$suffix"
+            }
+        }
+
+        fun resolveNextSequentialBranch(desiredBranch: String, existingBranches: Collection<String>): String {
+            val cleanDesired = sanitizeBranchName(desiredBranch)
+            val existingLower = existingBranches.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.toSet()
+            if (cleanDesired.lowercase() !in existingLower) {
+                return cleanDesired
+            }
+            var seq = 2
+            while (seq <= 999) {
+                val candidate = appendSequentialBranchSuffix(cleanDesired, seq)
+                if (candidate.lowercase() !in existingLower) {
+                    return candidate
+                }
+                seq++
+            }
+            return appendSequentialBranchSuffix(
+                cleanDesired,
+                (System.currentTimeMillis() % 100_000L).toInt(),
+            )
         }
 
         fun mergeCatalogJson(
             existingCatalogJson: String?,
             entry: ExamCatalogEntry,
             isWeb: Boolean,
+            includeEs: Boolean = false,
+            includeComments: Boolean = false,
         ): String {
             val array = runCatching {
                 val trimmed = existingCatalogJson?.trim().orEmpty()
                 if (trimmed.isBlank()) JSONArray() else JSONArray(trimmed)
             }.getOrDefault(JSONArray())
 
+            var existingObj: JSONObject? = null
+            for (i in 0 until array.length()) {
+                val obj = array.optJSONObject(i) ?: continue
+                if (obj.optString("id") == entry.id) {
+                    existingObj = obj
+                    break
+                }
+            }
+
             val prefix = if (isWeb) "./exams/${entry.id}" else "exams/${entry.id}"
-            val hasEs = !entry.questionsEsPath.isNullOrBlank() || !entry.secondaryLanguage.isNullOrBlank()
-            val hasComments = !entry.commentsPath.isNullOrBlank() || entry.hasImportedCommentsOverride
+            val existingHasEs = existingObj != null && (
+                (!existingObj.isNull("questionsEsPath") && existingObj.optString("questionsEsPath").isNotBlank()) ||
+                    (!existingObj.isNull("secondaryLanguage") && existingObj.optString("secondaryLanguage").isNotBlank())
+                )
+            val existingHasComments = existingObj != null &&
+                !existingObj.isNull("commentsPath") &&
+                existingObj.optString("commentsPath").isNotBlank()
+
+            val hasEs = includeEs || existingHasEs || !entry.questionsEsPath.isNullOrBlank() || !entry.secondaryLanguage.isNullOrBlank()
+            val hasComments = includeComments || existingHasComments || !entry.commentsPath.isNullOrBlank() || entry.hasImportedCommentsOverride
 
             val newItem = JSONObject().apply {
                 put("id", entry.id)
-                put("shortCode", entry.shortCode.ifBlank { entry.id.uppercase() })
-                put("title", entry.title)
-                put("provider", entry.provider.ifBlank { "Comunidad" })
-                put("description", entry.description)
-                put("primaryLanguage", entry.primaryLanguage.ifBlank { "EN" })
+                put("shortCode", entry.shortCode.ifBlank { existingObj?.optString("shortCode").orEmpty().ifBlank { entry.id.uppercase() } })
+                put("title", entry.title.ifBlank { existingObj?.optString("title").orEmpty().ifBlank { entry.id } })
+                put("provider", entry.provider.ifBlank { existingObj?.optString("provider").orEmpty().ifBlank { "Comunidad" } })
+                put("description", entry.description.ifBlank { existingObj?.optString("description").orEmpty() })
+                put("primaryLanguage", entry.primaryLanguage.ifBlank { existingObj?.optString("primaryLanguage").orEmpty().ifBlank { "EN" } })
                 if (hasEs) {
-                    put("secondaryLanguage", entry.secondaryLanguage ?: "ES")
+                    put("secondaryLanguage", entry.secondaryLanguage ?: existingObj?.optString("secondaryLanguage")?.takeIf { it.isNotBlank() } ?: "ES")
                 } else {
                     put("secondaryLanguage", JSONObject.NULL)
                 }

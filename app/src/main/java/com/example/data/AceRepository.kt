@@ -102,7 +102,13 @@ class AceRepository(
         _commentsRefreshTick,
     ) { bundled, customList, _ ->
         val bundledRefreshed = bundled.map { entry ->
-            entry.copy(hasImportedCommentsOverride = loader.hasLocalCommentsFile(entry.id))
+            val hasLocalEs = loader.hasLocalQuestionsEsFile(entry.id)
+            entry.copy(
+                secondaryLanguage = if (hasLocalEs) (entry.secondaryLanguage ?: "ES") else entry.secondaryLanguage,
+                hasImportedCommentsOverride = loader.hasLocalCommentsFile(entry.id),
+                hasLocalQuestionsOverride = loader.hasLocalQuestionsFile(entry.id),
+                hasLocalQuestionsEsOverride = hasLocalEs,
+            )
         }
         val customEntries = customList.map { c ->
             ExamCatalogEntry(
@@ -312,6 +318,9 @@ class AceRepository(
                     anyChange = true
                 }
             }
+            if (loader.cleanupMatchingLocalQuestions(b)) {
+                anyChange = true
+            }
         }
 
         if (anyChange) {
@@ -413,13 +422,52 @@ class AceRepository(
         }
     }
 
-    suspend fun clearLocalCommentsOverride(examId: String): Result<Unit> {
+    suspend fun importExamUpdates(
+        examId: String,
+        questionsEnUri: Uri?,
+        questionsEsUri: Uri?,
+        commentsUri: Uri?,
+    ): Result<Triple<Boolean, Boolean, Int>> {
         return try {
-            loader.clearImportedComments(examId)
+            val entry = findExamEntryForContribution(examId)
+                ?: throw IllegalStateException("No se encontró el examen '$examId'.")
+            val summary = loader.saveImportedExamUpdates(
+                entry = entry,
+                questionsEnUri = questionsEnUri,
+                questionsEsUri = questionsEsUri,
+                commentsUri = commentsUri,
+            )
             if (_selectedExamId.value == examId) {
                 loadExamByIdInternal(examId)
             }
             val custom = dao.getCustomExamsOnce().firstOrNull { it.examId == examId }
+            if (custom != null) {
+                val hasEs = custom.hasEsTranslation || summary.second
+                dao.upsertCustomExam(
+                    custom.copy(
+                        secondaryLanguage = if (hasEs) "ES" else custom.secondaryLanguage,
+                        hasEsTranslation = hasEs,
+                        hasCommentsFile = custom.hasCommentsFile || summary.third > 0,
+                        updatedAt = System.currentTimeMillis(),
+                    )
+                )
+            }
+            _commentsRefreshTick.value += 1
+            Result.success(summary)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun clearLocalCommentsOverride(examId: String): Result<Unit> {
+        return try {
+            val custom = dao.getCustomExamsOnce().firstOrNull { it.examId == examId }
+            loader.clearLocalOverrides(examId, isCustom = custom != null)
+            if (_selectedExamId.value == examId) {
+                loadExamByIdInternal(examId)
+            }
             if (custom != null) {
                 dao.upsertCustomExam(
                     custom.copy(
@@ -532,6 +580,11 @@ class AceRepository(
         branchName: String,
         githubToken: String,
         entryOverride: ExamCatalogEntry? = null,
+        isCommentsOnly: Boolean = false,
+        isNewExam: Boolean = false,
+        includeQuestionsEn: Boolean? = null,
+        includeQuestionsEs: Boolean? = null,
+        includeComments: Boolean? = null,
     ): Result<GitHubPrResult> {
         val entry = entryOverride ?: findExamEntryForContribution(examId)
             ?: return Result.failure(IllegalStateException("No se encontró el examen '$examId'."))
@@ -539,30 +592,47 @@ class AceRepository(
             entry = entry,
             branchNameInput = branchName,
             githubToken = githubToken,
+            isCommentsOnly = isCommentsOnly,
+            isNewExam = isNewExam,
+            includeQuestionsEn = includeQuestionsEn,
+            includeQuestionsEs = includeQuestionsEs,
+            includeComments = includeComments,
         )
     }
 
     suspend fun exportExamPrZip(
         examId: String,
         branchName: String,
+        includeQuestionsEn: Boolean? = null,
+        includeQuestionsEs: Boolean? = null,
+        includeComments: Boolean? = null,
     ): Result<File> {
         val entry = findExamEntryForContribution(examId)
             ?: return Result.failure(IllegalStateException("No se encontró el examen '$examId'."))
         return gitHubContributor.exportPrBundleZip(
             entry = entry,
             branchNameInput = branchName,
+            includeQuestionsEn = includeQuestionsEn,
+            includeQuestionsEs = includeQuestionsEs,
+            includeComments = includeComments,
         )
     }
 
     private suspend fun findExamEntryForContribution(examId: String): ExamCatalogEntry? {
         availableExams.value.firstOrNull { it.id == examId }?.let { cached ->
             return cached.copy(
-                hasImportedCommentsOverride = loader.importedCommentsFile(examId).exists()
+                hasImportedCommentsOverride = loader.hasLocalCommentsFile(examId),
+                hasLocalQuestionsOverride = !cached.isCustom && loader.hasLocalQuestionsFile(examId),
+                hasLocalQuestionsEsOverride = !cached.isCustom && loader.hasLocalQuestionsEsFile(examId),
             )
         }
         val bundled = _bundledCatalog.value.ifEmpty { loader.loadBundledCatalog() }
         bundled.firstOrNull { it.id == examId }?.let { b ->
-            return b.copy(hasImportedCommentsOverride = loader.importedCommentsFile(examId).exists())
+            return b.copy(
+                hasImportedCommentsOverride = loader.hasLocalCommentsFile(examId),
+                hasLocalQuestionsOverride = loader.hasLocalQuestionsFile(examId),
+                hasLocalQuestionsEsOverride = loader.hasLocalQuestionsEsFile(examId),
+            )
         }
         val c = dao.getCustomExamsOnce().firstOrNull { it.examId == examId } ?: return null
         return ExamCatalogEntry(
@@ -577,7 +647,7 @@ class AceRepository(
             questionsEsPath = if (c.hasEsTranslation) loader.importedQuestionsEsFile(c.examId).absolutePath else null,
             commentsPath = if (c.hasCommentsFile) loader.importedCommentsFile(c.examId).absolutePath else null,
             isCustom = true,
-            hasImportedCommentsOverride = loader.importedCommentsFile(c.examId).exists(),
+            hasImportedCommentsOverride = loader.hasLocalCommentsFile(c.examId),
         )
     }
 

@@ -253,7 +253,7 @@ button, input, textarea {
 }
 
 .main-content.with-bottom-bar {
-  padding-bottom: 96px;
+  padding-bottom: calc(96px + env(safe-area-inset-bottom, 0px));
 }
 
 /* Icon Buttons & Badges */
@@ -934,7 +934,7 @@ button, input, textarea {
 .bottom-bar-inner {
   max-width: 680px;
   margin: 0 auto;
-  padding: 12px 16px;
+  padding: 12px 16px calc(12px + env(safe-area-inset-bottom, 0px));
   display: flex;
   align-items: center;
   gap: 10px;
