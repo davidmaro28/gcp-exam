@@ -69,8 +69,20 @@ class QuestionBankLoader(private val context: Context) {
             examId = entry.id,
         )
 
-        val bundledMap = readBundledCommentsMap(entry)
-        val localFile = existingImportedCommentsFile(entry.id)
+        val bundledRawText = readBundledCommentsRawText(entry)
+        val bundledMap = if (!bundledRawText.isNullOrBlank()) {
+            runCatching { QuestionEvaluation.parseCommentsJson(bundledRawText) }.getOrDefault(emptyMap())
+        } else {
+            emptyMap()
+        }
+        var localFile = existingImportedCommentsFile(entry.id)
+        if (localFile != null && !entry.isCustom && !bundledRawText.isNullOrBlank()) {
+            val localRawText = runCatching { localFile.readText() }.getOrNull()
+            if (localRawText != null && localRawText.trim() == bundledRawText.trim()) {
+                localFile.delete()
+                localFile = null
+            }
+        }
         val localMap = if (localFile != null) {
             runCatching { QuestionEvaluation.parseCommentsJson(localFile.readText()) }.getOrDefault(emptyMap())
         } else {
@@ -203,8 +215,20 @@ class QuestionBankLoader(private val context: Context) {
         }.getOrNull()
     }
 
-    private fun readBundledCommentsMap(entry: ExamCatalogEntry): Map<Int, List<QuestionComment>> {
-        if (entry.isCustom) return emptyMap()
+    fun hasLocalCommentsFile(examId: String): Boolean = existingImportedCommentsFile(examId) != null
+
+    fun readLocalCommentsRawText(examId: String): String? =
+        existingImportedCommentsFile(examId)?.let { runCatching { it.readText() }.getOrNull() }
+
+    suspend fun copyLocalCommentsIfPresent(fromExamId: String, toExamId: String) = withContext(Dispatchers.IO) {
+        if (fromExamId == toExamId) return@withContext
+        val src = existingImportedCommentsFile(fromExamId) ?: return@withContext
+        val dstDir = examImportDir(toExamId).apply { mkdirs() }
+        File(dstDir, "comments.json").writeText(src.readText())
+    }
+
+    fun readBundledCommentsRawText(entry: ExamCatalogEntry): String? {
+        if (entry.isCustom) return null
         val candidatePaths = buildList {
             if (!entry.commentsPath.isNullOrBlank()) add(entry.commentsPath)
             if (entry.id == "ace") add("exams/ace/comments.json")
@@ -216,10 +240,10 @@ class QuestionBankLoader(private val context: Context) {
             }.getOrNull()
             if (!text.isNullOrBlank()) {
                 val parsed = runCatching { QuestionEvaluation.parseCommentsJson(text) }.getOrNull()
-                if (parsed != null) return parsed
+                if (parsed != null) return text
             }
         }
-        return emptyMap()
+        return null
     }
 
     private fun readUriText(uri: Uri): String =

@@ -80,6 +80,108 @@ export function sanitizeExamId(raw) {
   return cleaned || `exam_${String(Date.now()).slice(-6)}`;
 }
 
+export function normalizeExamTitle(raw) {
+  return String(raw || '')
+    .trim()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+export function findMatchingBundledExam(customExam, bundledCatalog = []) {
+  if (!customExam || !Array.isArray(bundledCatalog)) return null;
+  const customId = String(customExam.id || '').trim().toLowerCase();
+  const customCode = String(customExam.shortCode || '').trim().toLowerCase();
+  const customTitle = normalizeExamTitle(customExam.title);
+
+  const byId = bundledCatalog.find((b) => String(b?.id || '').trim().toLowerCase() === customId);
+  if (byId) return byId;
+
+  if (!customCode || !customTitle) return null;
+  return (
+    bundledCatalog.find((b) => {
+      const bCode = String(b?.shortCode || '').trim().toLowerCase();
+      const bTitle = normalizeExamTitle(b?.title);
+      return bCode === customCode && bTitle === customTitle;
+    }) || null
+  );
+}
+
+export function deduplicateExamList(bundledCatalog = [], customExams = []) {
+  const bundled = Array.isArray(bundledCatalog) ? bundledCatalog : [];
+  const bundledIds = new Set(bundled.map((b) => String(b?.id || '').trim().toLowerCase()));
+  const filteredCustom = (Array.isArray(customExams) ? customExams : []).filter((c) => {
+    const cid = String(c?.id || '').trim().toLowerCase();
+    if (!cid || bundledIds.has(cid)) return false;
+    return !findMatchingBundledExam(c, bundled);
+  });
+  return [...bundled, ...filteredCustom];
+}
+
+export function migrateExamIdInStateMaps({
+  fromExamId,
+  toExamId,
+  progressByQuestion = {},
+  sessionsById = {},
+  reportsById = {},
+  selectedExamId = null,
+}) {
+  if (!fromExamId || !toExamId || fromExamId === toExamId) {
+    return {
+      progressByQuestion,
+      sessionsById,
+      reportsById,
+      selectedExamId,
+      changed: false,
+    };
+  }
+
+  let changed = false;
+  const nextProgress = {};
+  for (const [key, rec] of Object.entries(progressByQuestion)) {
+    if (!rec || typeof rec !== 'object') continue;
+    const recExam = String(rec.examId || 'ace').trim() || 'ace';
+    const targetExam = recExam === fromExamId ? toExamId : recExam;
+    if (recExam === fromExamId) changed = true;
+    const qNum = Number(rec.questionNumber);
+    const targetKey = Number.isFinite(qNum) ? progressStorageKey(targetExam, qNum) : key;
+    const candidate = { ...rec, examId: targetExam };
+    const existing = nextProgress[targetKey];
+    if (!existing || Number(candidate.clientUpdatedAt || 0) >= Number(existing.clientUpdatedAt || 0)) {
+      nextProgress[targetKey] = candidate;
+    }
+  }
+
+  const nextSessions = {};
+  for (const [sid, sess] of Object.entries(sessionsById)) {
+    if (!sess || typeof sess !== 'object') continue;
+    const sExam = String(sess.examId || 'ace').trim() || 'ace';
+    if (sExam === fromExamId) changed = true;
+    nextSessions[sid] = sExam === fromExamId ? { ...sess, examId: toExamId } : sess;
+  }
+
+  const nextReports = {};
+  for (const [rid, rep] of Object.entries(reportsById)) {
+    if (!rep || typeof rep !== 'object') continue;
+    const rExam = String(rep.examId || 'ace').trim() || 'ace';
+    if (rExam === fromExamId) changed = true;
+    nextReports[rid] = rExam === fromExamId ? { ...rep, examId: toExamId } : rep;
+  }
+
+  const nextSelected = selectedExamId === fromExamId ? toExamId : selectedExamId;
+  if (nextSelected !== selectedExamId) changed = true;
+
+  return {
+    progressByQuestion: nextProgress,
+    sessionsById: nextSessions,
+    reportsById: nextReports,
+    selectedExamId: nextSelected,
+    changed,
+  };
+}
+
 export function progressStorageKey(examId, questionNumber) {
   const eid = String(examId || 'ace').trim() || 'ace';
   return `${eid}::${Math.trunc(Number(questionNumber))}`;

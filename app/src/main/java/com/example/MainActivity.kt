@@ -111,11 +111,9 @@ fun AceExamApp() {
         )
     }
 
-    // Automatically sync when a signed-in user is observed
+    // Automatically switch local profile and sync when user auth state changes
     LaunchedEffect(currentUser?.uid) {
-        if (!currentUser?.uid.isNullOrBlank()) {
-            homeViewModel.syncWithCloud()
-        }
+        homeViewModel.onAuthUserChanged(currentUser?.uid)
     }
 
     if (!hubUiState.hasInitialized) {
@@ -130,6 +128,22 @@ fun AceExamApp() {
 
     val startDestination = remember {
         if (!hubUiState.selectedExamId.isNullOrBlank()) ROUTE_HOME else ROUTE_EXAMS
+    }
+
+    var lastObservedProfileId by remember { mutableStateOf(hubUiState.activeProfileId) }
+    LaunchedEffect(hubUiState.activeProfileId) {
+        if (hubUiState.activeProfileId != lastObservedProfileId) {
+            lastObservedProfileId = hubUiState.activeProfileId
+            navController.navigate(ROUTE_EXAMS) {
+                popUpTo(navController.graph.id) { inclusive = true }
+                launchSingleTop = true
+            }
+            if (!hubUiState.selectedExamId.isNullOrBlank()) {
+                navController.navigate(ROUTE_HOME) {
+                    launchSingleTop = true
+                }
+            }
+        }
     }
 
     NavHost(

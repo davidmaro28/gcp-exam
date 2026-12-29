@@ -380,32 +380,7 @@ fun HomeScreen(
                             }
                         }
 
-                        // 4. Community comments.json loader card
-                        item {
-                            CommentsFileStatusCard(
-                                loadedQuestionCount = uiState.loadedCommentsQuestionCount,
-                                hasImportedOverride = uiState.hasImportedCommentsOverride,
-                                onImportComments = {
-                                    onResetPrSubmissionState()
-                                    showImportCommentsDialog = true
-                                },
-                                onClearLocalComments = onClearLocalComments,
-                                onSwitchExam = onOpenExamsHub,
-                            )
-                        }
-
-                        // 5. Excluded questions transparency notice
-                        if (bank != null && bank.excludedQuestions.isNotEmpty()) {
-                            item {
-                                ExcludedNoticeCard(
-                                    tiedCount = bank.tiedCount,
-                                    noVotesCount = bank.noVotesCount,
-                                    onClick = { showExcludedDialog = true },
-                                )
-                            }
-                        }
-
-                        // 6. Primary CTA
+                        // 4. Primary CTA
                         item {
                             Button(
                                 onClick = { onOpenConfigurator(null, null) },
@@ -424,6 +399,31 @@ fun HomeScreen(
                                 Text(
                                     text = stringResource(R.string.home_new_test_cta),
                                     style = MaterialTheme.typography.titleSmall,
+                                )
+                            }
+                        }
+
+                        // 5. Community comments.json loader card
+                        item {
+                            CommentsFileStatusCard(
+                                loadedQuestionCount = uiState.loadedCommentsQuestionCount,
+                                hasImportedOverride = uiState.hasImportedCommentsOverride,
+                                onImportComments = {
+                                    onResetPrSubmissionState()
+                                    showImportCommentsDialog = true
+                                },
+                                onClearLocalComments = onClearLocalComments,
+                                onSwitchExam = onOpenExamsHub,
+                            )
+                        }
+
+                        // 6. Excluded questions transparency notice
+                        if (bank != null && bank.excludedQuestions.isNotEmpty()) {
+                            item {
+                                ExcludedNoticeCard(
+                                    tiedCount = bank.tiedCount,
+                                    noVotesCount = bank.noVotesCount,
+                                    onClick = { showExcludedDialog = true },
                                 )
                             }
                         }

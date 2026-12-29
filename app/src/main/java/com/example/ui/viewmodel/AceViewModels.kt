@@ -50,6 +50,7 @@ sealed interface PrSubmissionState {
 
 data class ExamsHubUiState(
     val hasInitialized: Boolean = false,
+    val activeProfileId: String = AceRepository.GUEST_PROFILE_ID,
     val selectedExamId: String? = null,
     val exams: List<ExamHubCardItem> = emptyList(),
     val syncStatus: SyncStatusState = SyncStatusState.Idle,
@@ -118,11 +119,13 @@ class ExamsHubViewModel(
 
     val uiState: StateFlow<ExamsHubUiState> = combine(
         hubCatalogFlow,
+        repository.activeProfileId,
         repository.syncStatus,
         hubFeedbackFlow,
-    ) { catalogTriple, syncStatus, feedback ->
+    ) { catalogTriple, profileId, syncStatus, feedback ->
         ExamsHubUiState(
             hasInitialized = catalogTriple.first,
+            activeProfileId = profileId,
             selectedExamId = catalogTriple.second,
             exams = catalogTriple.third,
             syncStatus = syncStatus,
@@ -557,8 +560,19 @@ class HomeViewModel(
         }
     }
 
+    fun onAuthUserChanged(uid: String?) {
+        viewModelScope.launch {
+            repository.onAuthUserChanged(uid)
+            if (!uid.isNullOrBlank()) {
+                repository.syncWithCloud()
+            }
+        }
+    }
+
     fun onSignedOut() {
-        repository.resetSyncStateOnSignOut()
+        viewModelScope.launch {
+            repository.resetSyncStateOnSignOut()
+        }
     }
 }
 

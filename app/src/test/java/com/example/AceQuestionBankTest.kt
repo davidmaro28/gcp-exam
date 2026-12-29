@@ -40,6 +40,7 @@ class AceQuestionBankTest {
         assertTrue(catalog.any { it.id == "ace" })
 
         val aceEntry = catalog.first { it.id == "ace" }
+        assertEquals("Associate Cloud Engineer", aceEntry.title)
         val loaded = loader.loadExam(aceEntry)
         val summary = loaded.bank
 
@@ -222,8 +223,8 @@ class AceQuestionBankTest {
             ),
         )
 
-        val aceProgress = dao.observeProgressByExam("ace").first()
-        val pcaProgress = dao.observeProgressByExam("pca").first()
+        val aceProgress = dao.observeProgressByExam("guest", "ace").first()
+        val pcaProgress = dao.observeProgressByExam("guest", "pca").first()
         assertEquals(1, aceProgress.size)
         assertEquals(1, pcaProgress.size)
         assertEquals(QuestionOutcomeStatus.CORRECT.name, aceProgress.first().currentStatus)
@@ -246,8 +247,8 @@ class AceQuestionBankTest {
         )
         dao.upsertSession(session)
 
-        val activeAce = dao.observeActiveSessionForExam("ace").first()
-        val activePca = dao.observeActiveSessionForExam("pca").first()
+        val activeAce = dao.observeActiveSessionForExam("guest", "ace").first()
+        val activePca = dao.observeActiveSessionForExam("guest", "pca").first()
         assertNotNull(activeAce)
         assertNull(activePca)
         assertEquals("sess_resume_test", activeAce?.sessionId)
@@ -369,5 +370,236 @@ class AceQuestionBankTest {
         val androidPca = androidMerged.getJSONObject(1)
         assertEquals("exams/pca/questions_en.json", androidPca.getString("questionsPath"))
         assertEquals("exams/pca/comments.json", androidPca.getString("commentsPath"))
+    }
+
+    @Test
+    fun `matches merged bundled exam and deduplicates exam catalog list`() {
+        val bundledAce = ExamCatalogEntry(
+            id = "ace",
+            shortCode = "ACE",
+            title = "Associate Cloud Engineer",
+            provider = "Google Cloud",
+            description = "Bundled ACE",
+            questionsPath = "exams/ace/questions_en.json",
+            isCustom = false,
+        )
+        val bundledPca = ExamCatalogEntry(
+            id = "pca",
+            shortCode = "PCA",
+            title = "Professional Cloud Architect",
+            provider = "Google Cloud",
+            description = "Bundled PCA",
+            questionsPath = "exams/pca/questions_en.json",
+            isCustom = false,
+        )
+        val localAliasPca = ExamCatalogEntry(
+            id = "pca_local_2",
+            shortCode = "PCA",
+            title = "  professional cloud architect ",
+            provider = "Google Cloud",
+            description = "Local PCA",
+            questionsPath = "/local/pca/questions_en.json",
+            isCustom = true,
+        )
+        val localSameId = bundledPca.copy(
+            isCustom = true,
+            hasImportedCommentsOverride = true,
+        )
+        val unrelatedCustom = ExamCatalogEntry(
+            id = "custom_sec",
+            shortCode = "PCS",
+            title = "Professional Cloud Security Engineer",
+            provider = "Google Cloud",
+            description = "Custom",
+            questionsPath = "/local/pcs/questions_en.json",
+            isCustom = true,
+        )
+
+        val matchedByCodeTitle = QuestionEvaluation.findMatchingBundledExam(
+            localAliasPca,
+            listOf(bundledAce, bundledPca),
+        )
+        assertEquals("pca", matchedByCodeTitle?.id)
+
+        assertEquals("pca", QuestionEvaluation.findMatchingBundledExam(localSameId, listOf(bundledAce, bundledPca))?.id)
+
+        val deduped = QuestionEvaluation.deduplicateExamList(
+            bundledCatalog = listOf(bundledAce, bundledPca),
+            customExams = listOf(localSameId, localAliasPca, unrelatedCustom),
+        )
+        assertEquals(listOf("ace", "pca", "custom_sec"), deduped.map { it.id })
+        assertFalse(deduped.first { it.id == "pca" }.isCustom)
+        assertTrue(deduped.first { it.id == "custom_sec" }.isCustom)
+    }
+
+    @Test
+    fun `room isolates user profiles adopts guest into first user and migrates exam ids`() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = Room.inMemoryDatabaseBuilder(context, AceDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        val dao = db.appDao()
+
+        dao.upsertProgress(
+            QuestionProgressEntity(
+                userId = "guest",
+                examId = "pca_local_1",
+                questionNumber = 7,
+                everFailed = false,
+                currentStatus = QuestionOutcomeStatus.CORRECT.name,
+                manualOverride = ManualOverride.NONE.name,
+                attempts = 1,
+                correctCount = 1,
+                updatedAt = 1000L,
+            ),
+        )
+        dao.upsertSession(
+            TestSessionEntity(
+                userId = "guest",
+                sessionId = "sess_guest",
+                examId = "pca_local_1",
+                mode = "PRACTICE",
+                poolType = "ALL",
+                selectionType = "RANDOM",
+                questionNumbersJson = "[7]",
+                currentIndex = 0,
+                answersJson = "{}",
+                revealedNumbersJson = "[]",
+                displayLanguage = "ES",
+                completed = false,
+                createdAt = 1000L,
+                updatedAt = 1000L,
+            ),
+        )
+
+        // First signed-in user adopts legacy/guest progress once
+        dao.adoptGuestDataIntoProfile("user_a")
+        assertTrue(dao.getAllProgressOnce("guest").isEmpty())
+        assertEquals(1, dao.getAllProgressOnce("user_a").size)
+
+        // Signing in a second user starts clean and does not touch user_a
+        assertTrue(dao.getAllProgressOnce("user_b").isEmpty())
+        dao.upsertProgress(
+            QuestionProgressEntity(
+                userId = "user_b",
+                examId = "ace",
+                questionNumber = 1,
+                everFailed = true,
+                currentStatus = QuestionOutcomeStatus.FAILED.name,
+                manualOverride = ManualOverride.NONE.name,
+                attempts = 1,
+                correctCount = 0,
+                updatedAt = 2000L,
+            ),
+        )
+        assertEquals(1, dao.getAllProgressOnce("user_a").size)
+        assertEquals(1, dao.getAllProgressOnce("user_b").size)
+        assertTrue(dao.getAllProgressOnce("guest").isEmpty())
+
+        // Migrating merged custom exam id preserves user_a data under canonical id
+        dao.migrateExamIdAcrossUsers(fromExamId = "pca_local_1", toExamId = "pca")
+        val migratedProgress = dao.observeProgressByExam("user_a", "pca").first()
+        val migratedSession = dao.observeActiveSessionForExam("user_a", "pca").first()
+        assertEquals(1, migratedProgress.size)
+        assertEquals(7, migratedProgress.first().questionNumber)
+        assertEquals("sess_guest", migratedSession?.sessionId)
+
+        db.close()
+    }
+
+    @Test
+    fun `room migration 2 to 3 preserves progress under guest profile`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val dbFile = context.getDatabasePath("test_mig_2_3.db")
+        dbFile.delete()
+
+        val sqliteDb = android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(dbFile, null)
+        sqliteDb.execSQL(
+            """
+            CREATE TABLE question_progress (
+                examId TEXT NOT NULL,
+                questionNumber INTEGER NOT NULL,
+                everFailed INTEGER NOT NULL,
+                currentStatus TEXT NOT NULL,
+                manualOverride TEXT NOT NULL,
+                attempts INTEGER NOT NULL,
+                correctCount INTEGER NOT NULL,
+                updatedAt INTEGER NOT NULL,
+                PRIMARY KEY(examId, questionNumber)
+            )
+            """.trimIndent(),
+        )
+        sqliteDb.execSQL(
+            """
+            INSERT INTO question_progress VALUES ('ace', 12, 0, 'CORRECT', 'NONE', 1, 1, 5000)
+            """.trimIndent(),
+        )
+        sqliteDb.execSQL(
+            """
+            CREATE TABLE test_sessions (
+                sessionId TEXT NOT NULL PRIMARY KEY,
+                examId TEXT NOT NULL,
+                mode TEXT NOT NULL,
+                poolType TEXT NOT NULL,
+                selectionType TEXT NOT NULL,
+                questionNumbersJson TEXT NOT NULL,
+                currentIndex INTEGER NOT NULL,
+                answersJson TEXT NOT NULL,
+                revealedNumbersJson TEXT NOT NULL,
+                displayLanguage TEXT NOT NULL,
+                completed INTEGER NOT NULL,
+                createdAt INTEGER NOT NULL,
+                updatedAt INTEGER NOT NULL
+            )
+            """.trimIndent(),
+        )
+        sqliteDb.execSQL(
+            """
+            CREATE TABLE translation_reports (
+                reportId TEXT NOT NULL PRIMARY KEY,
+                examId TEXT NOT NULL,
+                questionNumber INTEGER NOT NULL,
+                affectedPart TEXT NOT NULL,
+                userNote TEXT NOT NULL,
+                questionTextEn TEXT NOT NULL,
+                questionTextEs TEXT NOT NULL,
+                optionsSnapshotEn TEXT NOT NULL,
+                optionsSnapshotEs TEXT NOT NULL,
+                status TEXT NOT NULL,
+                createdAt INTEGER NOT NULL,
+                updatedAt INTEGER NOT NULL
+            )
+            """.trimIndent(),
+        )
+        sqliteDb.version = 2
+        sqliteDb.close()
+
+        val supportDb = androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory()
+            .create(
+                androidx.sqlite.db.SupportSQLiteOpenHelper.Configuration.builder(context)
+                    .name(dbFile.name)
+                    .callback(object : androidx.sqlite.db.SupportSQLiteOpenHelper.Callback(3) {
+                        override fun onCreate(db: androidx.sqlite.db.SupportSQLiteDatabase) {}
+                        override fun onUpgrade(
+                            db: androidx.sqlite.db.SupportSQLiteDatabase,
+                            oldVersion: Int,
+                            newVersion: Int,
+                        ) {
+                            AceDatabase.MIGRATION_2_3.migrate(db)
+                        }
+                    })
+                    .build(),
+            )
+            .writableDatabase
+
+        val cursor = supportDb.query("SELECT userId, examId, questionNumber, currentStatus FROM question_progress")
+        assertTrue(cursor.moveToFirst())
+        assertEquals("guest", cursor.getString(0))
+        assertEquals("ace", cursor.getString(1))
+        assertEquals(12, cursor.getInt(2))
+        assertEquals("CORRECT", cursor.getString(3))
+        cursor.close()
+        supportDb.close()
+        dbFile.delete()
     }
 }

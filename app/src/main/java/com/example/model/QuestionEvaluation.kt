@@ -3,6 +3,7 @@ package com.example.model
 import com.example.data.local.QuestionProgressEntity
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.Types
+import java.text.Normalizer
 
 object QuestionEvaluation {
 
@@ -182,6 +183,46 @@ object QuestionEvaluation {
             .trim('_')
             .take(40)
         return cleaned.ifBlank { "exam_${System.currentTimeMillis().toString().takeLast(6)}" }
+    }
+
+    fun normalizeExamTitle(raw: String): String {
+        val nfd = Normalizer.normalize(raw.trim(), Normalizer.Form.NFD)
+        val noDiacritics = Regex("""\p{InCombiningDiacriticalMarks}+""").replace(nfd, "")
+        return noDiacritics
+            .lowercase()
+            .replace(Regex("""[^a-z0-9]+"""), " ")
+            .trim()
+    }
+
+    fun findMatchingBundledExam(
+        customExam: ExamCatalogEntry,
+        bundledCatalog: List<ExamCatalogEntry>,
+    ): ExamCatalogEntry? {
+        val customId = customExam.id.trim().lowercase()
+        bundledCatalog.firstOrNull { it.id.trim().lowercase() == customId }?.let { return it }
+
+        val customCode = customExam.shortCode.trim().lowercase()
+        val customTitle = normalizeExamTitle(customExam.title)
+        if (customCode.isEmpty() || customTitle.isEmpty()) return null
+
+        return bundledCatalog.firstOrNull { b ->
+            b.shortCode.trim().lowercase() == customCode &&
+                normalizeExamTitle(b.title) == customTitle
+        }
+    }
+
+    fun deduplicateExamList(
+        bundledCatalog: List<ExamCatalogEntry>,
+        customExams: List<ExamCatalogEntry>,
+    ): List<ExamCatalogEntry> {
+        val bundledIds = bundledCatalog.map { it.id.trim().lowercase() }.toSet()
+        val filteredCustom = customExams.filter { c ->
+            val cid = c.id.trim().lowercase()
+            cid.isNotEmpty() &&
+                cid !in bundledIds &&
+                findMatchingBundledExam(c, bundledCatalog) == null
+        }
+        return bundledCatalog + filteredCustom
     }
 
     fun normalizeSelection(letters: Collection<String>): String =

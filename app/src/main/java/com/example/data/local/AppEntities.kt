@@ -5,9 +5,10 @@ import androidx.room.PrimaryKey
 
 @Entity(
     tableName = "question_progress",
-    primaryKeys = ["examId", "questionNumber"],
+    primaryKeys = ["userId", "examId", "questionNumber"],
 )
 data class QuestionProgressEntity(
+    val userId: String = "guest",
     val examId: String = "ace",
     val questionNumber: Int,
     val everFailed: Boolean,
@@ -18,9 +19,13 @@ data class QuestionProgressEntity(
     val updatedAt: Long,
 )
 
-@Entity(tableName = "test_sessions")
+@Entity(
+    tableName = "test_sessions",
+    primaryKeys = ["userId", "sessionId"],
+)
 data class TestSessionEntity(
-    @PrimaryKey val sessionId: String,
+    val userId: String = "guest",
+    val sessionId: String,
     val examId: String = "ace",
     val mode: String,
     val poolType: String,
@@ -35,9 +40,13 @@ data class TestSessionEntity(
     val updatedAt: Long,
 )
 
-@Entity(tableName = "translation_reports")
+@Entity(
+    tableName = "translation_reports",
+    primaryKeys = ["userId", "reportId"],
+)
 data class TranslationReportEntity(
-    @PrimaryKey val reportId: String,
+    val userId: String = "guest",
+    val reportId: String,
     val examId: String = "ace",
     val questionNumber: Int,
     val affectedPart: String,

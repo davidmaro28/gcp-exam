@@ -6,12 +6,15 @@ import {
   computeAutomaticOutcomeRecord,
   computeManualOverrideRecord,
   decodeHtmlEntities,
+  deduplicateExamList,
+  findMatchingBundledExam,
   isInFailedPool,
   isSelectionCorrect,
   isUnanswered,
   ManualOverride,
   mergeProgressMaps,
   mergeSessionsMaps,
+  migrateExamIdInStateMaps,
   parseCommentsJson,
   parseUpvotesCount,
   progressStorageKey,
@@ -192,4 +195,44 @@ test('github-pr helpers sanitize branches, merge catalogs cleanly, and build val
   assert.equal(zipBytes[eocdOffset + 2], 0x05);
   assert.equal(zipBytes[eocdOffset + 3], 0x06);
 });
+
+test('bundled catalog title is Associate Cloud Engineer and custom exams deduplicate cleanly', () => {
+  const catalog = JSON.parse(fs.readFileSync(new URL('./exams/catalog.json', import.meta.url), 'utf8'));
+  const ace = catalog.find((e) => e.id === 'ace');
+  assert.equal(ace?.title, 'Associate Cloud Engineer');
+
+  const duplicateById = { id: 'pca', shortCode: 'PCA', title: 'Professional Cloud Architect', isCustom: true };
+  const duplicateByMeta = { id: 'pca_2', shortCode: 'pca', title: '  Professional Cloud Architect! ', isCustom: true };
+  const unrelatedCustom = { id: 'cka', shortCode: 'CKA', title: 'Certified Kubernetes Administrator', isCustom: true };
+
+  assert.equal(findMatchingBundledExam(duplicateById, catalog)?.id, 'pca');
+  assert.equal(findMatchingBundledExam(duplicateByMeta, catalog)?.id, 'pca');
+  assert.equal(findMatchingBundledExam(unrelatedCustom, catalog), null);
+
+  const deduped = deduplicateExamList(catalog, [duplicateById, duplicateByMeta, unrelatedCustom]);
+  assert.equal(deduped.length, catalog.length + 1);
+  assert.equal(deduped.filter((e) => e.id === 'pca').length, 1);
+
+  const migrated = migrateExamIdInStateMaps({
+    fromExamId: 'pca_2',
+    toExamId: 'pca',
+    progressByQuestion: {
+      'pca_2::4': { examId: 'pca_2', questionNumber: 4, clientUpdatedAt: 2000 },
+    },
+    sessionsById: {
+      s1: { sessionId: 's1', examId: 'pca_2', currentIndex: 2 },
+    },
+    reportsById: {
+      r1: { reportId: 'r1', examId: 'pca_2', questionNumber: 4 },
+    },
+    selectedExamId: 'pca_2',
+  });
+  assert.equal(migrated.changed, true);
+  assert.equal(migrated.selectedExamId, 'pca');
+  assert.equal(migrated.progressByQuestion['pca::4']?.examId, 'pca');
+  assert.equal(migrated.progressByQuestion['pca_2::4'], undefined);
+  assert.equal(migrated.sessionsById.s1.examId, 'pca');
+  assert.equal(migrated.reportsById.r1.examId, 'pca');
+});
+
 

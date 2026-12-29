@@ -647,6 +647,22 @@ private fun ExamHubCard(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                Button(
+                    onClick = onOpen,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("open_exam_${entry.id}"),
+                ) {
+                    Text(if (item.isDefaultSelected) "Continuar examen" else "Abrir examen")
+                    Spacer(Modifier.width(6.dp))
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Outlined.ArrowForward,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+
                 OutlinedButton(
                     onClick = onImportComments,
                     modifier = Modifier
@@ -691,22 +707,6 @@ private fun ExamHubCard(
                         Spacer(Modifier.width(6.dp))
                         Text("Enviar PR a GitHub")
                     }
-                }
-
-                Button(
-                    onClick = onOpen,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 48.dp)
-                        .testTag("open_exam_${entry.id}"),
-                ) {
-                    Text(if (item.isDefaultSelected) "Continuar examen" else "Abrir examen")
-                    Spacer(Modifier.width(6.dp))
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Outlined.ArrowForward,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp),
-                    )
                 }
             }
         }
@@ -854,7 +854,7 @@ private fun ImportCustomExamDialog(
     var questionsEsUri by remember { mutableStateOf<Uri?>(null) }
     var commentsUri by remember { mutableStateOf<Uri?>(null) }
 
-    var sendPr by remember { mutableStateOf(false) }
+    var sendPr by remember { mutableStateOf(true) }
     var branchName by remember { mutableStateOf("") }
     var branchEdited by remember { mutableStateOf(false) }
     var githubToken by remember { mutableStateOf("") }

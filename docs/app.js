@@ -4,8 +4,10 @@ import {
   buildTranslationExportJson,
   computeAutomaticOutcomeRecord,
   computeManualOverrideRecord,
+  deduplicateExamList,
   DisplayLanguage,
   effectiveStatus,
+  findMatchingBundledExam,
   isInFailedPool,
   isSelectionCorrect,
   isUnanswered,
@@ -13,6 +15,7 @@ import {
   mergeProgressMaps,
   mergeReportsMaps,
   mergeSessionsMaps,
+  migrateExamIdInStateMaps,
   normalizeSelection,
   parseCommentsJson,
   PART_LABELS_ES,
@@ -50,6 +53,7 @@ import {
 } from './github-pr.js';
 
 const DEFAULT_EXAM_ID = 'ace';
+const GUEST_PROFILE_ID = 'guest';
 
 const STORAGE_KEYS = {
   PROGRESS: 'ace_exam_progress_v1',
@@ -59,6 +63,7 @@ const STORAGE_KEYS = {
   CUSTOM_EXAMS: 'exam_prep_custom_exams_v1',
   COMMENT_OVERRIDES: 'exam_prep_comment_overrides_v1',
   THEME: 'ace_exam_theme_v1',
+  LEGACY_MIGRATED: 'exam_prep_profile_migrated_v2',
 };
 
 const IDB_NAME = 'exam_prep_files_db';
@@ -115,15 +120,16 @@ const state = {
   bundledCatalog: [],
   customExams: loadJsonStorage(STORAGE_KEYS.CUSTOM_EXAMS, []),
   commentOverrides: loadJsonStorage(STORAGE_KEYS.COMMENT_OVERRIDES, {}),
-  selectedExamId: localStorage.getItem(STORAGE_KEYS.SELECTED_EXAM) || null,
+  activeProfileId: GUEST_PROFILE_ID,
+  selectedExamId: null,
   bank: null,
   commentsByQuestion: new Map(),
   hasImportedCommentsOverride: false,
 
   // Local + synced store (progressByQuestion keyed by "<examId>::<questionNumber>")
-  progressByQuestion: migrateProgressStorage(loadJsonStorage(STORAGE_KEYS.PROGRESS, {})),
-  sessionsById: migrateSessionsStorage(loadJsonStorage(STORAGE_KEYS.SESSIONS, {})),
-  reportsById: migrateReportsStorage(loadJsonStorage(STORAGE_KEYS.REPORTS, {})),
+  progressByQuestion: {},
+  sessionsById: {},
+  reportsById: {},
 
   // Auth & Sync
   currentUser: null,
@@ -284,16 +290,114 @@ function loadJsonStorage(key, fallback) {
   }
 }
 
+function normalizeProfileId(uid) {
+  return String(uid || '').trim() || GUEST_PROFILE_ID;
+}
+
+function profileStorageKey(baseKey, profileId = state.activeProfileId) {
+  return `${baseKey}__${normalizeProfileId(profileId)}`;
+}
+
+function loadProfileData(profileId) {
+  const pid = normalizeProfileId(profileId);
+  return {
+    progressByQuestion: migrateProgressStorage(loadJsonStorage(profileStorageKey(STORAGE_KEYS.PROGRESS, pid), {})),
+    sessionsById: migrateSessionsStorage(loadJsonStorage(profileStorageKey(STORAGE_KEYS.SESSIONS, pid), {})),
+    reportsById: migrateReportsStorage(loadJsonStorage(profileStorageKey(STORAGE_KEYS.REPORTS, pid), {})),
+    selectedExamId: localStorage.getItem(profileStorageKey(STORAGE_KEYS.SELECTED_EXAM, pid)) || null,
+  };
+}
+
+function saveProfileData(profileId, data) {
+  const pid = normalizeProfileId(profileId);
+  localStorage.setItem(profileStorageKey(STORAGE_KEYS.PROGRESS, pid), JSON.stringify(data.progressByQuestion || {}));
+  localStorage.setItem(profileStorageKey(STORAGE_KEYS.SESSIONS, pid), JSON.stringify(data.sessionsById || {}));
+  localStorage.setItem(profileStorageKey(STORAGE_KEYS.REPORTS, pid), JSON.stringify(data.reportsById || {}));
+  const selKey = profileStorageKey(STORAGE_KEYS.SELECTED_EXAM, pid);
+  if (data.selectedExamId) {
+    localStorage.setItem(selKey, data.selectedExamId);
+  } else {
+    localStorage.removeItem(selKey);
+  }
+}
+
+function listStoredProfileIds() {
+  const ids = new Set([GUEST_PROFILE_ID, normalizeProfileId(state.activeProfileId)]);
+  const prefixes = [
+    `${STORAGE_KEYS.PROGRESS}__`,
+    `${STORAGE_KEYS.SESSIONS}__`,
+    `${STORAGE_KEYS.REPORTS}__`,
+    `${STORAGE_KEYS.SELECTED_EXAM}__`,
+  ];
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (!k) continue;
+      for (const prefix of prefixes) {
+        if (k.startsWith(prefix)) {
+          const suffix = k.slice(prefix.length).trim();
+          if (suffix) ids.add(suffix);
+        }
+      }
+    }
+  } catch {
+    // ignore storage iteration error
+  }
+  return Array.from(ids);
+}
+
+function migrateLegacyFlatStorageOnce(initialProfileId) {
+  try {
+    if (localStorage.getItem(STORAGE_KEYS.LEGACY_MIGRATED) === '1') return;
+    const rawProgress = loadJsonStorage(STORAGE_KEYS.PROGRESS, null);
+    const rawSessions = loadJsonStorage(STORAGE_KEYS.SESSIONS, null);
+    const rawReports = loadJsonStorage(STORAGE_KEYS.REPORTS, null);
+    const rawSelected = localStorage.getItem(STORAGE_KEYS.SELECTED_EXAM);
+
+    const hasLegacy =
+      (rawProgress && Object.keys(rawProgress).length > 0) ||
+      (rawSessions && Object.keys(rawSessions).length > 0) ||
+      (rawReports && Object.keys(rawReports).length > 0) ||
+      Boolean(rawSelected);
+
+    if (hasLegacy) {
+      const targetPid = normalizeProfileId(initialProfileId);
+      const existing = loadProfileData(targetPid);
+      const hasExisting =
+        Object.keys(existing.progressByQuestion).length > 0 ||
+        Object.keys(existing.sessionsById).length > 0 ||
+        Object.keys(existing.reportsById).length > 0 ||
+        Boolean(existing.selectedExamId);
+      if (!hasExisting) {
+        saveProfileData(targetPid, {
+          progressByQuestion: migrateProgressStorage(rawProgress || {}),
+          sessionsById: migrateSessionsStorage(rawSessions || {}),
+          reportsById: migrateReportsStorage(rawReports || {}),
+          selectedExamId: rawSelected || null,
+        });
+      }
+    }
+
+    localStorage.removeItem(STORAGE_KEYS.PROGRESS);
+    localStorage.removeItem(STORAGE_KEYS.SESSIONS);
+    localStorage.removeItem(STORAGE_KEYS.REPORTS);
+    localStorage.removeItem(STORAGE_KEYS.SELECTED_EXAM);
+    localStorage.setItem(STORAGE_KEYS.LEGACY_MIGRATED, '1');
+  } catch (err) {
+    console.warn('Legacy migration skipped:', err);
+  }
+}
+
 function saveStorage() {
   try {
-    localStorage.setItem(STORAGE_KEYS.PROGRESS, JSON.stringify(state.progressByQuestion));
-    localStorage.setItem(STORAGE_KEYS.SESSIONS, JSON.stringify(state.sessionsById));
-    localStorage.setItem(STORAGE_KEYS.REPORTS, JSON.stringify(state.reportsById));
+    saveProfileData(state.activeProfileId, {
+      progressByQuestion: state.progressByQuestion,
+      sessionsById: state.sessionsById,
+      reportsById: state.reportsById,
+      selectedExamId: state.selectedExamId,
+    });
     localStorage.setItem(STORAGE_KEYS.CUSTOM_EXAMS, JSON.stringify(state.customExams));
     localStorage.setItem(STORAGE_KEYS.COMMENT_OVERRIDES, JSON.stringify(state.commentOverrides));
-    if (state.selectedExamId) {
-      localStorage.setItem(STORAGE_KEYS.SELECTED_EXAM, state.selectedExamId);
-    }
   } catch (err) {
     console.warn('localStorage write failed:', err);
   }
@@ -344,7 +448,7 @@ function generateId(prefix, len) {
 }
 
 function getAllExams() {
-  return [...state.bundledCatalog, ...state.customExams];
+  return deduplicateExamList(state.bundledCatalog, state.customExams);
 }
 
 function getActiveExamEntry() {
@@ -445,13 +549,14 @@ async function loadExamById(examId) {
     }
   }
 
+  let bundledCommentsRawText = null;
   let bundledCommentsMap = new Map();
   if (!entry.isCustom && entry.commentsPath) {
     try {
       const resC = await fetch(entry.commentsPath);
       if (resC.ok) {
-        const cText = await resC.text();
-        bundledCommentsMap = parseCommentsJson(cText);
+        bundledCommentsRawText = await resC.text();
+        bundledCommentsMap = parseCommentsJson(bundledCommentsRawText);
       }
     } catch {
       bundledCommentsMap = new Map();
@@ -459,7 +564,18 @@ async function loadExamById(examId) {
   }
 
   let localCommentsMap = new Map();
-  const overrideCommentsText = await idbGet(fileKey(entry.id, 'comments'));
+  let overrideCommentsText = await idbGet(fileKey(entry.id, 'comments'));
+  if (
+    overrideCommentsText &&
+    !entry.isCustom &&
+    bundledCommentsRawText &&
+    overrideCommentsText.trim() === bundledCommentsRawText.trim()
+  ) {
+    await idbDelete(fileKey(entry.id, 'comments'));
+    delete state.commentOverrides[entry.id];
+    overrideCommentsText = null;
+  }
+
   if (overrideCommentsText) {
     try {
       localCommentsMap = parseCommentsJson(overrideCommentsText);
@@ -481,6 +597,115 @@ async function loadExamById(examId) {
   state.commentsByQuestion = commentsMap;
   state.hasImportedCommentsOverride = hasOverride;
   saveStorage();
+}
+
+async function reconcileCustomExamsWithCatalog() {
+  const bundled = state.bundledCatalog || [];
+  if (bundled.length === 0) return;
+
+  let changed = false;
+  const remainingCustom = [];
+
+  for (const custom of state.customExams || []) {
+    const match = findMatchingBundledExam(custom, bundled);
+    if (!match) {
+      remainingCustom.push(custom);
+      continue;
+    }
+
+    changed = true;
+    const fromId = custom.id;
+    const toId = match.id;
+
+    if (fromId !== toId) {
+      const migratedActive = migrateExamIdInStateMaps({
+        fromExamId: fromId,
+        toExamId: toId,
+        progressByQuestion: state.progressByQuestion,
+        sessionsById: state.sessionsById,
+        reportsById: state.reportsById,
+        selectedExamId: state.selectedExamId,
+      });
+      state.progressByQuestion = migratedActive.progressByQuestion;
+      state.sessionsById = migratedActive.sessionsById;
+      state.reportsById = migratedActive.reportsById;
+      state.selectedExamId = migratedActive.selectedExamId;
+
+      for (const pid of listStoredProfileIds()) {
+        if (pid === normalizeProfileId(state.activeProfileId)) continue;
+        const pData = loadProfileData(pid);
+        const migrated = migrateExamIdInStateMaps({
+          fromExamId: fromId,
+          toExamId: toId,
+          ...pData,
+        });
+        if (migrated.changed) {
+          saveProfileData(pid, migrated);
+        }
+      }
+    }
+
+    await idbDelete(fileKey(fromId, 'questions'));
+    await idbDelete(fileKey(fromId, 'questions_es'));
+
+    const localCommentsText = await idbGet(fileKey(fromId, 'comments'));
+    let shouldDropLocalComments = Boolean(match.commentsPath && custom.hasCommentsFile);
+    if (!shouldDropLocalComments && localCommentsText && match.commentsPath) {
+      try {
+        const resC = await fetch(match.commentsPath);
+        if (resC.ok) {
+          const bundledCommentsText = await resC.text();
+          if (bundledCommentsText.trim() === localCommentsText.trim()) {
+            shouldDropLocalComments = true;
+          }
+        }
+      } catch {
+        // keep local override if offline and unverified
+      }
+    }
+
+    if (shouldDropLocalComments || !localCommentsText) {
+      await idbDelete(fileKey(fromId, 'comments'));
+      delete state.commentOverrides[fromId];
+      if (match.commentsPath) {
+        delete state.commentOverrides[toId];
+      }
+    } else if (fromId !== toId) {
+      await idbSet(fileKey(toId, 'comments'), localCommentsText);
+      await idbDelete(fileKey(fromId, 'comments'));
+      delete state.commentOverrides[fromId];
+      state.commentOverrides[toId] = true;
+    }
+  }
+
+  // Also clean redundant local comment overrides on bundled exams once their PR merges
+  for (const b of bundled) {
+    if (!b.commentsPath || !state.commentOverrides[b.id]) continue;
+    const localText = await idbGet(fileKey(b.id, 'comments'));
+    if (!localText) {
+      delete state.commentOverrides[b.id];
+      changed = true;
+      continue;
+    }
+    try {
+      const resC = await fetch(b.commentsPath);
+      if (resC.ok) {
+        const bundledText = await resC.text();
+        if (bundledText.trim() === localText.trim()) {
+          await idbDelete(fileKey(b.id, 'comments'));
+          delete state.commentOverrides[b.id];
+          changed = true;
+        }
+      }
+    } catch {
+      // ignore offline
+    }
+  }
+
+  if (changed) {
+    state.customExams = remainingCustom;
+    saveStorage();
+  }
 }
 
 async function selectAndOpenExam(examId) {
@@ -770,8 +995,12 @@ async function deleteCustomExam(examId) {
   await idbDelete(fileKey(examId, 'comments'));
 
   if (state.selectedExamId === examId) {
-    state.selectedExamId = DEFAULT_EXAM_ID;
-    await loadExamById(DEFAULT_EXAM_ID);
+    state.selectedExamId = null;
+    state.bank = null;
+    state.commentsByQuestion = new Map();
+    state.hasImportedCommentsOverride = false;
+    state.activeSessionId = null;
+    state.route = 'exams';
   }
   saveStorage();
   state.modal = null;
@@ -1703,6 +1932,10 @@ function renderExamsHubScreen() {
             : ''}
 
           <div style="display:flex;flex-direction:column;gap:8px;">
+            <button type="button" class="btn btn-primary btn-full" data-action="select-exam" data-exam-id="${escapeHtml(entry.id)}">
+              <span>${isDefault ? 'Continuar examen' : 'Abrir examen'}</span>
+              ${ICONS.arrowForward}
+            </button>
             <button type="button" class="btn btn-outlined btn-full" data-action="request-import-comments" data-exam-id="${escapeHtml(entry.id)}">
               ${ICONS.forum}
               <span>Añadir comentarios (JSON)</span>
@@ -1718,10 +1951,6 @@ function renderExamsHubScreen() {
                 </button>
               `
               : ''}
-            <button type="button" class="btn btn-primary btn-full" data-action="select-exam" data-exam-id="${escapeHtml(entry.id)}">
-              <span>${isDefault ? 'Continuar examen' : 'Abrir examen'}</span>
-              ${ICONS.arrowForward}
-            </button>
           </div>
         </article>
       `;
@@ -1994,14 +2223,14 @@ function renderHomeScreen() {
           </div>
         </section>
 
-        ${commentsCardHtml}
-
-        ${excludedNoticeHtml}
-
         <button type="button" class="btn btn-primary btn-lg btn-full" data-action="open-config" data-pool="" data-random="">
           ${ICONS.tune}
           <span>Configurar nuevo test</span>
         </button>
+
+        ${commentsCardHtml}
+
+        ${excludedNoticeHtml}
       </main>
     `,
   };
@@ -3070,7 +3299,7 @@ document.addEventListener('click', async (e) => {
         questionsEsName: '',
         commentsText: '',
         commentsName: '',
-        sendPr: false,
+        sendPr: true,
         branchName: '',
         branchEdited: false,
         githubToken: '',
@@ -3143,7 +3372,7 @@ document.addEventListener('click', async (e) => {
         alreadyHasComments,
         commentsText: '',
         commentsName: '',
-        sendPr: false,
+        sendPr: true,
         branchName: sanitizeBranchName(entry?.title || examId),
         branchEdited: false,
         githubToken: '',
@@ -3586,29 +3815,118 @@ document.addEventListener('keydown', (e) => {
 
 // --- Bootstrap ---
 
+async function applyActiveProfile(user, options = {}) {
+  const { syncCloud = true } = options;
+  const nextProfileId = normalizeProfileId(user?.uid);
+  const prevProfileId = state.activeProfileId;
+
+  if (options.savePrevious !== false && prevProfileId) {
+    saveStorage();
+  }
+
+  detachCloudListeners();
+  state.currentUser = user || null;
+  state.activeProfileId = nextProfileId;
+  state.activeSessionId = null;
+  state.bank = null;
+  state.commentsByQuestion = new Map();
+  state.hasImportedCommentsOverride = false;
+  state.commentsUi = { expanded: {}, sort: {}, onlyWithChoice: {}, limit: {} };
+  state.expandedSummaryQuestions = {};
+  state.config.error = null;
+  state.syncStatus = { kind: 'idle', summary: '', timestamp: 0, error: '' };
+  if (state.modal && state.modal !== 'sync') {
+    state.modal = null;
+    state.modalPayload = null;
+  }
+
+  const profileData = loadProfileData(nextProfileId);
+  state.progressByQuestion = profileData.progressByQuestion;
+  state.sessionsById = profileData.sessionsById;
+  state.reportsById = profileData.reportsById;
+  state.selectedExamId = profileData.selectedExamId;
+
+  const allIds = new Set(getAllExams().map((e) => e.id));
+  if (state.selectedExamId && allIds.has(state.selectedExamId)) {
+    try {
+      await loadExamById(state.selectedExamId);
+      state.route = 'home';
+    } catch {
+      state.selectedExamId = null;
+      state.bank = null;
+      state.route = 'exams';
+    }
+  } else {
+    state.selectedExamId = null;
+    state.route = 'exams';
+  }
+
+  render({ scrollTop: true });
+
+  if (user?.uid && syncCloud) {
+    await syncWithCloud();
+    attachCloudListeners(user.uid);
+  }
+}
+
 async function init() {
+  let resolveInitialAuth = null;
+  let initialResolved = false;
+  const initialAuthPromise = new Promise((resolve) => {
+    resolveInitialAuth = (user) => {
+      if (!initialResolved) {
+        initialResolved = true;
+        resolve(user || null);
+      }
+    };
+  });
+  const authFallbackTimer = setTimeout(() => {
+    if (resolveInitialAuth) resolveInitialAuth(null);
+  }, 2500);
+
+  let authInitComplete = false;
+  subscribeAuthState(async (user) => {
+    if (!authInitComplete) {
+      resolveInitialAuth(user || null);
+      return;
+    }
+    const prevUid = state.currentUser?.uid || null;
+    const nextUid = user?.uid || null;
+    if (prevUid !== nextUid) {
+      await applyActiveProfile(user, { savePrevious: true, syncCloud: true });
+    }
+  });
+
   try {
-    const resCatalog = await fetch('./exams/catalog.json');
+    const [resCatalog] = await Promise.all([
+      fetch('./exams/catalog.json'),
+      checkRedirectSignIn(),
+    ]);
     if (!resCatalog.ok) {
       throw new Error('No se pudo descargar el catálogo de exámenes.');
     }
     state.bundledCatalog = await resCatalog.json();
 
-    // Seamless upgrade for existing v1 users who already have ACE progress/sessions
-    let savedId = localStorage.getItem(STORAGE_KEYS.SELECTED_EXAM);
-    if (!savedId) {
-      const hasLegacyData =
-        Object.keys(state.progressByQuestion).length > 0 ||
-        Object.keys(state.sessionsById).length > 0;
-      if (hasLegacyData) {
-        savedId = DEFAULT_EXAM_ID;
-        localStorage.setItem(STORAGE_KEYS.SELECTED_EXAM, savedId);
-      }
-    }
+    const initialUser = await initialAuthPromise;
+    clearTimeout(authFallbackTimer);
+    authInitComplete = true;
+
+    const initialProfileId = normalizeProfileId(initialUser?.uid);
+    migrateLegacyFlatStorageOnce(initialProfileId);
+
+    state.currentUser = initialUser;
+    state.activeProfileId = initialProfileId;
+    const profileData = loadProfileData(initialProfileId);
+    state.progressByQuestion = profileData.progressByQuestion;
+    state.sessionsById = profileData.sessionsById;
+    state.reportsById = profileData.reportsById;
+    state.selectedExamId = profileData.selectedExamId;
+
+    await reconcileCustomExamsWithCatalog();
 
     const allIds = new Set(getAllExams().map((e) => e.id));
-    if (savedId && allIds.has(savedId)) {
-      await loadExamById(savedId);
+    if (state.selectedExamId && allIds.has(state.selectedExamId)) {
+      await loadExamById(state.selectedExamId);
       state.route = 'home';
     } else {
       state.selectedExamId = null;
@@ -3617,29 +3935,22 @@ async function init() {
 
     state.isLoading = false;
     state.loadError = null;
+    render();
+
+    if (initialUser?.uid) {
+      await syncWithCloud();
+      attachCloudListeners(initialUser.uid);
+    }
   } catch (err) {
+    clearTimeout(authFallbackTimer);
+    authInitComplete = true;
     state.isLoading = false;
     state.loadError =
       window.location.protocol === 'file:'
         ? 'Estás abriendo index.html directamente desde file://. Publícalo en GitHub Pages o ábrelo con un servidor HTTP local (por ejemplo: npx serve docs).'
         : err?.message || 'Error cargando los exámenes.';
-  }
-
-  render();
-
-  await checkRedirectSignIn();
-  subscribeAuthState((user) => {
-    const prevUid = state.currentUser?.uid || null;
-    state.currentUser = user || null;
-    if (user?.uid && user.uid !== prevUid) {
-      syncWithCloud();
-      attachCloudListeners(user.uid);
-    } else if (!user) {
-      detachCloudListeners();
-      state.syncStatus = { kind: 'idle', summary: '', timestamp: 0, error: '' };
-    }
     render();
-  });
+  }
 }
 
 init();

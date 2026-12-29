@@ -84,6 +84,9 @@ class AceRepository(
     private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    private val _activeUserId = MutableStateFlow(resolveProfileId(runCatching { auth.currentUser?.uid }.getOrNull()))
+    val activeProfileId: StateFlow<String> = _activeUserId.asStateFlow()
+
     private val _selectedExamId = MutableStateFlow<String?>(null)
     val selectedExamId: StateFlow<String?> = _selectedExamId.asStateFlow()
 
@@ -99,7 +102,7 @@ class AceRepository(
         _commentsRefreshTick,
     ) { bundled, customList, _ ->
         val bundledRefreshed = bundled.map { entry ->
-            entry.copy(hasImportedCommentsOverride = loader.importedCommentsFile(entry.id).exists())
+            entry.copy(hasImportedCommentsOverride = loader.hasLocalCommentsFile(entry.id))
         }
         val customEntries = customList.map { c ->
             ExamCatalogEntry(
@@ -114,10 +117,10 @@ class AceRepository(
                 questionsEsPath = if (c.hasEsTranslation) loader.importedQuestionsEsFile(c.examId).absolutePath else null,
                 commentsPath = if (c.hasCommentsFile) loader.importedCommentsFile(c.examId).absolutePath else null,
                 isCustom = true,
-                hasImportedCommentsOverride = loader.importedCommentsFile(c.examId).exists(),
+                hasImportedCommentsOverride = loader.hasLocalCommentsFile(c.examId),
             )
         }
-        bundledRefreshed + customEntries
+        QuestionEvaluation.deduplicateExamList(bundledRefreshed, customEntries)
     }.stateIn(repoScope, SharingStarted.Eagerly, emptyList())
 
     val activeExam: StateFlow<ExamCatalogEntry?> = combine(
@@ -143,32 +146,39 @@ class AceRepository(
     val syncStatus: StateFlow<SyncStatusState> = _syncStatus.asStateFlow()
 
     val allProgressByExam: StateFlow<Map<String, List<QuestionProgressEntity>>> =
-        dao.observeAllProgress()
+        _activeUserId.flatMapLatest { uid ->
+            dao.observeAllProgress(uid)
+        }
             .map { list -> list.groupBy { it.examId.ifBlank { DEFAULT_EXAM_ID } } }
             .stateIn(repoScope, SharingStarted.Eagerly, emptyMap())
 
     val progressByQuestion: StateFlow<Map<Int, QuestionProgressEntity>> =
-        _selectedExamId.flatMapLatest { examId ->
-            if (examId.isNullOrBlank()) {
-                flowOf(emptyList())
-            } else {
-                dao.observeProgressByExam(examId)
+        combine(_activeUserId, _selectedExamId) { uid, examId -> uid to examId }
+            .flatMapLatest { (uid, examId) ->
+                if (examId.isNullOrBlank()) {
+                    flowOf(emptyList())
+                } else {
+                    dao.observeProgressByExam(uid, examId)
+                }
             }
-        }
             .map { list -> list.associateBy { it.questionNumber } }
             .stateIn(repoScope, SharingStarted.Eagerly, emptyMap())
 
     val activeSession: Flow<DecodedTestSession?> =
-        _selectedExamId.flatMapLatest { examId ->
-            if (examId.isNullOrBlank()) {
-                flowOf(null)
-            } else {
-                dao.observeActiveSessionForExam(examId)
+        combine(_activeUserId, _selectedExamId) { uid, examId -> uid to examId }
+            .flatMapLatest { (uid, examId) ->
+                if (examId.isNullOrBlank()) {
+                    flowOf(null)
+                } else {
+                    dao.observeActiveSessionForExam(uid, examId)
+                }
             }
-        }.map { entity -> entity?.let(::decodeSession) }
+            .map { entity -> entity?.let(::decodeSession) }
 
     val allActiveSessionsByExam: Flow<Map<String, DecodedTestSession>> =
-        dao.observeAllIncompleteSessions()
+        _activeUserId.flatMapLatest { uid ->
+            dao.observeAllIncompleteSessions(uid)
+        }
             .map { sessions ->
                 val result = LinkedHashMap<String, DecodedTestSession>()
                 for (s in sessions) {
@@ -181,15 +191,27 @@ class AceRepository(
             }
 
     val translationReports: Flow<List<TranslationReportEntity>> =
-        _selectedExamId.flatMapLatest { examId ->
-            if (examId.isNullOrBlank()) {
-                dao.observeAllTranslationReports()
-            } else {
-                dao.observeTranslationReportsByExam(examId)
+        combine(_activeUserId, _selectedExamId) { uid, examId -> uid to examId }
+            .flatMapLatest { (uid, examId) ->
+                if (examId.isNullOrBlank()) {
+                    dao.observeAllTranslationReports(uid)
+                } else {
+                    dao.observeTranslationReportsByExam(uid, examId)
+                }
+            }
+
+    private val authStateListener = FirebaseAuth.AuthStateListener { firebaseAuth ->
+        val nextUid = firebaseAuth.currentUser?.uid
+        val nextProfile = resolveProfileId(nextUid)
+        if (_hasInitialized.value && nextProfile != _activeUserId.value) {
+            repoScope.launch {
+                onAuthUserChanged(nextUid)
             }
         }
+    }
 
     init {
+        runCatching { auth.addAuthStateListener(authStateListener) }
         repoScope.launch {
             initializeCatalogAndDefaultExam()
         }
@@ -200,16 +222,26 @@ class AceRepository(
             val bundled = loader.loadBundledCatalog()
             _bundledCatalog.value = bundled
 
-            var savedId = prefs.getString(PREF_SELECTED_EXAM_ID, null)?.takeIf { it.isNotBlank() }
-            if (savedId == null) {
-                // Seamless upgrade for v1 ACE users who already have local progress or sessions
-                val hasLegacyData = dao.getAllProgressOnce().isNotEmpty() || dao.getAllSessionsOnce().isNotEmpty()
-                if (hasLegacyData) {
-                    savedId = DEFAULT_EXAM_ID
-                    prefs.edit().putString(PREF_SELECTED_EXAM_ID, savedId).apply()
+            val initialProfile = resolveProfileId(runCatching { auth.currentUser?.uid }.getOrNull())
+            _activeUserId.value = initialProfile
+
+            if (!prefs.getBoolean(PREF_LEGACY_PROFILE_MIGRATED, false)) {
+                val legacySelected = prefs.getString(PREF_SELECTED_EXAM_ID, null)?.takeIf { it.isNotBlank() }
+                if (initialProfile != GUEST_PROFILE_ID) {
+                    dao.adoptGuestDataIntoProfile(initialProfile)
                 }
+                if (legacySelected != null && prefs.getString(selectedExamPrefKey(initialProfile), null).isNullOrBlank()) {
+                    prefs.edit().putString(selectedExamPrefKey(initialProfile), legacySelected).apply()
+                }
+                prefs.edit()
+                    .remove(PREF_SELECTED_EXAM_ID)
+                    .putBoolean(PREF_LEGACY_PROFILE_MIGRATED, true)
+                    .apply()
             }
 
+            reconcileCustomExamsWithCatalog(bundled)
+
+            val savedId = prefs.getString(selectedExamPrefKey(initialProfile), null)?.takeIf { it.isNotBlank() }
             val customExams = dao.getCustomExamsOnce()
             val allIds = bundled.map { it.id } + customExams.map { it.examId }
             val validSavedId = savedId?.takeIf { it in allIds }
@@ -230,9 +262,86 @@ class AceRepository(
         }
     }
 
+    private suspend fun reconcileCustomExamsWithCatalog(bundled: List<ExamCatalogEntry>) {
+        if (bundled.isEmpty()) return
+        var anyChange = false
+        val customList = dao.getCustomExamsOnce()
+        for (custom in customList) {
+            val customEntry = ExamCatalogEntry(
+                id = custom.examId,
+                shortCode = custom.shortCode,
+                title = custom.title,
+                provider = custom.provider,
+                description = custom.description,
+                isCustom = true,
+            )
+            val match = QuestionEvaluation.findMatchingBundledExam(customEntry, bundled) ?: continue
+            anyChange = true
+
+            if (custom.examId != match.id) {
+                dao.migrateExamIdAcrossUsers(custom.examId, match.id)
+                val editor = prefs.edit()
+                for ((prefKey, prefVal) in prefs.all) {
+                    if (prefKey.startsWith(PREF_SELECTED_EXAM_PREFIX) && prefVal == custom.examId) {
+                        editor.putString(prefKey, match.id)
+                    }
+                }
+                editor.apply()
+            }
+
+            val localCommentsText = loader.readLocalCommentsRawText(custom.examId)
+            val bundledCommentsText = loader.readBundledCommentsRawText(match)
+            val shouldDropLocalComments = !match.commentsPath.isNullOrBlank() && (
+                custom.hasCommentsFile ||
+                    (localCommentsText != null && bundledCommentsText != null &&
+                        localCommentsText.trim() == bundledCommentsText.trim())
+                )
+            if (!shouldDropLocalComments && localCommentsText != null && custom.examId != match.id) {
+                loader.copyLocalCommentsIfPresent(custom.examId, match.id)
+            }
+            dao.deleteCustomExam(custom.examId)
+            loader.deleteImportedExamFiles(custom.examId)
+        }
+
+        for (b in bundled) {
+            if (!b.commentsPath.isNullOrBlank() && loader.hasLocalCommentsFile(b.id)) {
+                val localText = loader.readLocalCommentsRawText(b.id)
+                val bundledText = loader.readBundledCommentsRawText(b)
+                if (localText != null && bundledText != null && localText.trim() == bundledText.trim()) {
+                    loader.clearImportedComments(b.id)
+                    anyChange = true
+                }
+            }
+        }
+
+        if (anyChange) {
+            _commentsRefreshTick.value += 1
+        }
+    }
+
+    suspend fun onAuthUserChanged(uid: String?) {
+        val nextProfile = resolveProfileId(uid)
+        if (nextProfile == _activeUserId.value) return
+        _activeUserId.value = nextProfile
+        _syncStatus.value = SyncStatusState.Idle
+        _questionBank.value = null
+        _commentsByQuestion.value = emptyMap()
+        _hasImportedCommentsOverride.value = false
+        _bankLoadError.value = null
+
+        val savedId = prefs.getString(selectedExamPrefKey(nextProfile), null)?.takeIf { it.isNotBlank() }
+        val allIds = availableExams.value.map { it.id }.toSet()
+        if (savedId != null && savedId in allIds) {
+            _selectedExamId.value = savedId
+            loadExamByIdInternal(savedId)
+        } else {
+            _selectedExamId.value = null
+        }
+    }
+
     suspend fun selectExam(examId: String): Result<Unit> {
         val cleanId = examId.trim()
-        prefs.edit().putString(PREF_SELECTED_EXAM_ID, cleanId).apply()
+        prefs.edit().putString(selectedExamPrefKey(_activeUserId.value), cleanId).apply()
         _selectedExamId.value = cleanId
         return loadExamByIdInternal(cleanId)
     }
@@ -255,10 +364,11 @@ class AceRepository(
                     questionsEsPath = if (c.hasEsTranslation) loader.importedQuestionsEsFile(c.examId).absolutePath else null,
                     commentsPath = if (c.hasCommentsFile) loader.importedCommentsFile(c.examId).absolutePath else null,
                     isCustom = true,
-                    hasImportedCommentsOverride = loader.importedCommentsFile(c.examId).exists(),
+                    hasImportedCommentsOverride = loader.hasLocalCommentsFile(c.examId),
                 )
             }
-            val entry = (bundled + customList).firstOrNull { it.id == examId }
+            val entry = QuestionEvaluation.deduplicateExamList(bundled, customList)
+                .firstOrNull { it.id == examId }
                 ?: throw IllegalStateException("No se encontró el examen '$examId'.")
 
             _questionBank.value = null
@@ -402,8 +512,18 @@ class AceRepository(
         val custom = dao.getCustomExamsOnce().firstOrNull { it.examId == examId } ?: return
         dao.deleteCustomExam(custom.examId)
         loader.deleteImportedExamFiles(custom.examId)
+        val editor = prefs.edit()
+        for ((prefKey, prefVal) in prefs.all) {
+            if (prefKey.startsWith(PREF_SELECTED_EXAM_PREFIX) && prefVal == examId) {
+                editor.remove(prefKey)
+            }
+        }
+        editor.apply()
         if (_selectedExamId.value == examId) {
-            selectExam(DEFAULT_EXAM_ID)
+            _selectedExamId.value = null
+            _questionBank.value = null
+            _commentsByQuestion.value = emptyMap()
+            _hasImportedCommentsOverride.value = false
         }
     }
 
@@ -462,7 +582,9 @@ class AceRepository(
     }
 
     fun observeSession(sessionId: String): Flow<DecodedTestSession?> =
-        dao.observeSessionById(sessionId).map { entity -> entity?.let(::decodeSession) }
+        _activeUserId.flatMapLatest { uid ->
+            dao.observeSessionById(uid, sessionId).map { entity -> entity?.let(::decodeSession) }
+        }
 
     suspend fun createTestSession(
         mode: TestMode,
@@ -471,6 +593,7 @@ class AceRepository(
         randomCount: Int,
         shuffleAllQuestions: Boolean,
     ): Result<String> {
+        val userId = _activeUserId.value
         val examId = _selectedExamId.value ?: DEFAULT_EXAM_ID
         val bank = _questionBank.value ?: return Result.failure(
             IllegalStateException("El banco de preguntas aún se está cargando.")
@@ -516,6 +639,7 @@ class AceRepository(
         val questionNums = selectedQuestions.map { it.number }
 
         val entity = TestSessionEntity(
+            userId = userId,
             sessionId = sessionId,
             examId = examId,
             mode = mode.name,
@@ -531,7 +655,7 @@ class AceRepository(
             updatedAt = now,
         )
 
-        dao.closeOtherIncompleteSessions(examId = examId, keepSessionId = sessionId, updatedAt = now)
+        dao.closeOtherIncompleteSessions(userId = userId, examId = examId, keepSessionId = sessionId, updatedAt = now)
         dao.upsertSession(entity)
         pushSessionInBackground(entity)
         return Result.success(sessionId)
@@ -542,7 +666,8 @@ class AceRepository(
         questionNumber: Int,
         normalizedAnswer: String,
     ) {
-        val current = dao.getSessionByIdOnce(sessionId) ?: return
+        val userId = _activeUserId.value
+        val current = dao.getSessionByIdOnce(userId, sessionId) ?: return
         if (current.completed) return
         val answers = cloudSync.decodeAnswersMap(current.answersJson).toMutableMap()
         if (normalizedAnswer.isBlank()) {
@@ -559,7 +684,8 @@ class AceRepository(
     }
 
     suspend fun updateSessionIndex(sessionId: String, newIndex: Int) {
-        val current = dao.getSessionByIdOnce(sessionId) ?: return
+        val userId = _activeUserId.value
+        val current = dao.getSessionByIdOnce(userId, sessionId) ?: return
         val qNums = cloudSync.decodeIntList(current.questionNumbersJson)
         if (qNums.isEmpty()) return
         val clamped = newIndex.coerceIn(0, qNums.lastIndex)
@@ -575,7 +701,7 @@ class AceRepository(
     }
 
     suspend fun updateSessionLanguage(sessionId: String, language: DisplayLanguage) {
-        val current = dao.getSessionByIdOnce(sessionId) ?: return
+        val current = dao.getSessionByIdOnce(_activeUserId.value, sessionId) ?: return
         if (current.displayLanguage == language.name) return
         val updated = current.copy(
             displayLanguage = language.name,
@@ -588,7 +714,8 @@ class AceRepository(
     }
 
     suspend fun revealPracticeAnswer(sessionId: String, questionNumber: Int) {
-        val current = dao.getSessionByIdOnce(sessionId) ?: return
+        val userId = _activeUserId.value
+        val current = dao.getSessionByIdOnce(userId, sessionId) ?: return
         val bank = _questionBank.value ?: return
         val question = bank.questionsByNumber[questionNumber] ?: return
         val examId = current.examId.ifBlank { DEFAULT_EXAM_ID }
@@ -609,12 +736,13 @@ class AceRepository(
             val answers = cloudSync.decodeAnswersMap(current.answersJson)
             val selected = answers[questionNumber.toString()]
             val isCorrect = QuestionEvaluation.isSelectionCorrect(question, selected)
-            recordAutomaticOutcome(examId = examId, questionNumber = questionNumber, isCorrect = isCorrect, now = now)
+            recordAutomaticOutcome(userId = userId, examId = examId, questionNumber = questionNumber, isCorrect = isCorrect, now = now)
         }
     }
 
     suspend fun completeSession(sessionId: String) {
-        val current = dao.getSessionByIdOnce(sessionId) ?: return
+        val userId = _activeUserId.value
+        val current = dao.getSessionByIdOnce(userId, sessionId) ?: return
         if (current.completed) return
         val examId = current.examId.ifBlank { DEFAULT_EXAM_ID }
         val bank = _questionBank.value?.takeIf { it.examId == examId }
@@ -631,8 +759,8 @@ class AceRepository(
                 val selected = answers[qNum.toString()]
                 if (selected.isNullOrBlank()) continue
                 val isCorrect = QuestionEvaluation.isSelectionCorrect(question, selected)
-                val existing = dao.getProgressForQuestion(examId, qNum)
-                updatedEntities += computeAutomaticOutcomeEntity(examId, qNum, existing, isCorrect, now)
+                val existing = dao.getProgressForQuestion(userId, examId, qNum)
+                updatedEntities += computeAutomaticOutcomeEntity(userId, examId, qNum, existing, isCorrect, now)
             }
             if (updatedEntities.isNotEmpty()) {
                 dao.upsertProgressList(updatedEntities)
@@ -653,11 +781,13 @@ class AceRepository(
         override: ManualOverride,
         examIdOverride: String? = null,
     ) {
+        val userId = _activeUserId.value
         val examId = examIdOverride ?: _selectedExamId.value ?: DEFAULT_EXAM_ID
-        val existing = dao.getProgressForQuestion(examId, questionNumber)
+        val existing = dao.getProgressForQuestion(userId, examId, questionNumber)
         val now = System.currentTimeMillis()
         val updated = when (override) {
             ManualOverride.FORCED_FAILED -> QuestionProgressEntity(
+                userId = userId,
                 examId = examId,
                 questionNumber = questionNumber,
                 everFailed = true,
@@ -668,6 +798,7 @@ class AceRepository(
                 updatedAt = now,
             )
             ManualOverride.FORCED_CORRECT -> QuestionProgressEntity(
+                userId = userId,
                 examId = examId,
                 questionNumber = questionNumber,
                 everFailed = existing?.everFailed ?: false,
@@ -678,6 +809,7 @@ class AceRepository(
                 updatedAt = now,
             )
             ManualOverride.NONE -> QuestionProgressEntity(
+                userId = userId,
                 examId = examId,
                 questionNumber = questionNumber,
                 everFailed = existing?.everFailed ?: false,
@@ -693,18 +825,20 @@ class AceRepository(
     }
 
     private suspend fun recordAutomaticOutcome(
+        userId: String,
         examId: String,
         questionNumber: Int,
         isCorrect: Boolean,
         now: Long,
     ) {
-        val existing = dao.getProgressForQuestion(examId, questionNumber)
-        val updated = computeAutomaticOutcomeEntity(examId, questionNumber, existing, isCorrect, now)
+        val existing = dao.getProgressForQuestion(userId, examId, questionNumber)
+        val updated = computeAutomaticOutcomeEntity(userId, examId, questionNumber, existing, isCorrect, now)
         dao.upsertProgress(updated)
         pushProgressInBackground(updated)
     }
 
     private fun computeAutomaticOutcomeEntity(
+        userId: String,
         examId: String,
         questionNumber: Int,
         existing: QuestionProgressEntity?,
@@ -723,6 +857,7 @@ class AceRepository(
             else -> QuestionOutcomeStatus.CORRECT.name
         }
         return QuestionProgressEntity(
+            userId = userId,
             examId = examId,
             questionNumber = questionNumber,
             everFailed = (existing?.everFailed ?: false) || !isCorrect,
@@ -740,6 +875,7 @@ class AceRepository(
         userNote: String,
         examIdOverride: String? = null,
     ) {
+        val userId = _activeUserId.value
         val examId = examIdOverride ?: _selectedExamId.value ?: DEFAULT_EXAM_ID
         val now = System.currentTimeMillis()
         val rand = UUID.randomUUID().toString().replace("-", "").take(10)
@@ -752,6 +888,7 @@ class AceRepository(
         val optionsEs = question.choices.joinToString("\n") { "${it.key}: ${it.textEs}" }
 
         val entity = TranslationReportEntity(
+            userId = userId,
             reportId = reportId,
             examId = examId,
             questionNumber = question.number,
@@ -774,7 +911,8 @@ class AceRepository(
         affectedPart: AffectedTranslationPart,
         userNote: String,
     ) {
-        val current = dao.getAllTranslationReportsOnce().firstOrNull { it.reportId == reportId } ?: return
+        val userId = _activeUserId.value
+        val current = dao.getAllTranslationReportsOnce(userId).firstOrNull { it.reportId == reportId } ?: return
         if (current.status == TranslationReportStatus.REVIEWED.name) return
         val updated = current.copy(
             affectedPart = affectedPart.name,
@@ -786,7 +924,8 @@ class AceRepository(
     }
 
     suspend fun markTranslationReportReviewed(reportId: String) {
-        val current = dao.getAllTranslationReportsOnce().firstOrNull { it.reportId == reportId } ?: return
+        val userId = _activeUserId.value
+        val current = dao.getAllTranslationReportsOnce(userId).firstOrNull { it.reportId == reportId } ?: return
         if (current.status == TranslationReportStatus.REVIEWED.name) return
         val updated = current.copy(
             status = TranslationReportStatus.REVIEWED.name,
@@ -797,7 +936,8 @@ class AceRepository(
     }
 
     suspend fun deleteTranslationReport(reportId: String) {
-        dao.deleteTranslationReport(reportId)
+        val userId = _activeUserId.value
+        dao.deleteTranslationReport(userId, reportId)
         val uid = auth.currentUser?.uid
         if (!uid.isNullOrBlank()) {
             repoScope.launch {
@@ -807,8 +947,9 @@ class AceRepository(
     }
 
     suspend fun buildTranslationExportJson(): String {
+        val userId = _activeUserId.value
         val examId = _selectedExamId.value
-        val reports = dao.getAllTranslationReportsOnce()
+        val reports = dao.getAllTranslationReportsOnce(userId)
             .filter { examId == null || it.examId == examId }
         val array = JSONArray()
         for (report in reports) {
@@ -836,6 +977,7 @@ class AceRepository(
         if (uid.isNullOrBlank()) {
             return Result.failure(IllegalStateException("Inicia sesión con Google para sincronizar."))
         }
+        onAuthUserChanged(uid)
         _syncStatus.value = SyncStatusState.Syncing
 
         val fetchResult = cloudSync.fetchAllCloudData(uid)
@@ -850,8 +992,8 @@ class AceRepository(
         var pushedCount = 0
         var pulledCount = 0
 
-        // 1. Merge QuestionProgress keyed by (examId, questionNumber)
-        val localProgress = dao.getAllProgressOnce().associateBy {
+        // 1. Merge QuestionProgress keyed by (examId, questionNumber) within uid profile
+        val localProgress = dao.getAllProgressOnce(uid).associateBy {
             ProgressKey(it.examId.ifBlank { DEFAULT_EXAM_ID }, it.questionNumber)
         }
         val allProgressKeys = (localProgress.keys + remote.progressByKey.keys).distinct()
@@ -862,6 +1004,7 @@ class AceRepository(
             when {
                 local == null && rem != null -> {
                     progressToSaveLocally += QuestionProgressEntity(
+                        userId = uid,
                         examId = rem.effectiveExamId(),
                         questionNumber = rem.questionNumber.toInt(),
                         everFailed = rem.everFailed,
@@ -879,6 +1022,7 @@ class AceRepository(
                 local != null && rem != null -> {
                     if (rem.clientUpdatedAt > local.updatedAt) {
                         progressToSaveLocally += QuestionProgressEntity(
+                            userId = uid,
                             examId = rem.effectiveExamId(),
                             questionNumber = rem.questionNumber.toInt(),
                             everFailed = rem.everFailed,
@@ -899,8 +1043,8 @@ class AceRepository(
             dao.upsertProgressList(progressToSaveLocally)
         }
 
-        // 2. Merge TestSessions
-        val localSessions = dao.getAllSessionsOnce().associateBy { it.sessionId }
+        // 2. Merge TestSessions within uid profile
+        val localSessions = dao.getAllSessionsOnce(uid).associateBy { it.sessionId }
         val allSessionIds = (localSessions.keys + remote.sessionsById.keys).distinct()
         val sessionsToSaveLocally = mutableListOf<TestSessionEntity>()
         for (sessId in allSessionIds) {
@@ -909,6 +1053,7 @@ class AceRepository(
             when {
                 local == null && rem != null -> {
                     sessionsToSaveLocally += TestSessionEntity(
+                        userId = uid,
                         sessionId = rem.id,
                         examId = rem.effectiveExamId(),
                         mode = rem.mode,
@@ -931,6 +1076,7 @@ class AceRepository(
                 local != null && rem != null -> {
                     if (rem.clientUpdatedAt > local.updatedAt || (rem.completed && !local.completed)) {
                         sessionsToSaveLocally += TestSessionEntity(
+                            userId = uid,
                             sessionId = rem.id,
                             examId = rem.effectiveExamId(),
                             mode = rem.mode,
@@ -956,8 +1102,8 @@ class AceRepository(
             dao.upsertSessions(sessionsToSaveLocally)
         }
 
-        // 3. Merge TranslationReports
-        val localReports = dao.getAllTranslationReportsOnce().associateBy { it.reportId }
+        // 3. Merge TranslationReports within uid profile
+        val localReports = dao.getAllTranslationReportsOnce(uid).associateBy { it.reportId }
         val allReportIds = (localReports.keys + remote.reportsById.keys).distinct()
         val reportsToSaveLocally = mutableListOf<TranslationReportEntity>()
         for (repId in allReportIds) {
@@ -966,6 +1112,7 @@ class AceRepository(
             when {
                 local == null && rem != null -> {
                     reportsToSaveLocally += TranslationReportEntity(
+                        userId = uid,
                         reportId = rem.id,
                         examId = rem.effectiveExamId(),
                         questionNumber = rem.questionNumber.toInt(),
@@ -987,6 +1134,7 @@ class AceRepository(
                 local != null && rem != null -> {
                     if (rem.clientUpdatedAt > local.updatedAt || (rem.status == "REVIEWED" && local.status != "REVIEWED")) {
                         reportsToSaveLocally += TranslationReportEntity(
+                            userId = uid,
                             reportId = rem.id,
                             examId = rem.effectiveExamId(),
                             questionNumber = rem.questionNumber.toInt(),
@@ -1016,13 +1164,13 @@ class AceRepository(
         return Result.success(summary)
     }
 
-    fun resetSyncStateOnSignOut() {
-        _syncStatus.value = SyncStatusState.Idle
+    suspend fun resetSyncStateOnSignOut() {
+        onAuthUserChanged(null)
     }
 
     private fun pushProgressInBackground(entity: QuestionProgressEntity) {
         val uid = auth.currentUser?.uid ?: return
-        if (uid.isBlank()) return
+        if (uid.isBlank() || entity.userId != uid) return
         repoScope.launch {
             cloudSync.pushQuestionProgress(uid, entity)
         }
@@ -1030,7 +1178,7 @@ class AceRepository(
 
     private fun pushSessionInBackground(entity: TestSessionEntity) {
         val uid = auth.currentUser?.uid ?: return
-        if (uid.isBlank()) return
+        if (uid.isBlank() || entity.userId != uid) return
         repoScope.launch {
             cloudSync.pushTestSession(uid, entity)
         }
@@ -1038,7 +1186,7 @@ class AceRepository(
 
     private fun pushReportInBackground(entity: TranslationReportEntity) {
         val uid = auth.currentUser?.uid ?: return
-        if (uid.isBlank()) return
+        if (uid.isBlank() || entity.userId != uid) return
         repoScope.launch {
             cloudSync.pushTranslationReport(uid, entity)
         }
@@ -1070,7 +1218,16 @@ class AceRepository(
 
     companion object {
         const val DEFAULT_EXAM_ID = "ace"
+        const val GUEST_PROFILE_ID = "guest"
         private const val PREFS_NAME = "exam_prep_prefs"
         private const val PREF_SELECTED_EXAM_ID = "selected_exam_id"
+        private const val PREF_SELECTED_EXAM_PREFIX = "selected_exam_id_"
+        private const val PREF_LEGACY_PROFILE_MIGRATED = "profile_migrated_v3"
+
+        fun resolveProfileId(uid: String?): String =
+            uid?.trim()?.takeIf { it.isNotEmpty() } ?: GUEST_PROFILE_ID
+
+        private fun selectedExamPrefKey(profileId: String): String =
+            "$PREF_SELECTED_EXAM_PREFIX$profileId"
     }
 }

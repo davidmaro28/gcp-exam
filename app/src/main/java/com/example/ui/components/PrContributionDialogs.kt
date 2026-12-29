@@ -292,7 +292,7 @@ fun ImportCommentsWithPrDialog(
 ) {
     val context = LocalContext.current
     var selectedUri by remember(examTitle) { mutableStateOf<Uri?>(null) }
-    var sendPr by remember(examTitle) { mutableStateOf(false) }
+    var sendPr by remember(examTitle) { mutableStateOf(true) }
     var branchName by remember(examTitle, defaultBranchSeed) {
         mutableStateOf(GitHubExamContributor.sanitizeBranchName(defaultBranchSeed))
     }
