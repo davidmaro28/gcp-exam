@@ -134,6 +134,7 @@ export function buildSessionCreatePayload(session, timestampSentinel) {
       Object.entries(session.answersByQuestion || {}).map(([k, v]) => [String(k), String(v)])
     ),
     revealedNumbers: (session.revealedNumbers || []).map((n) => Math.trunc(Number(n))),
+    deferredNumbers: (session.deferredNumbers || []).map((n) => Math.trunc(Number(n))),
     displayLanguage: String(session.displayLanguage || 'EN'),
     completed: Boolean(session.completed),
     clientUpdatedAt: Math.trunc(Number(session.clientUpdatedAt || Date.now())),
@@ -151,6 +152,7 @@ export function buildSessionUpdatePayload(session, timestampSentinel) {
       Object.entries(session.answersByQuestion || {}).map(([k, v]) => [String(k), String(v)])
     ),
     revealedNumbers: (session.revealedNumbers || []).map((n) => Math.trunc(Number(n))),
+    deferredNumbers: (session.deferredNumbers || []).map((n) => Math.trunc(Number(n))),
     displayLanguage: String(session.displayLanguage || 'EN'),
     completed: Boolean(session.completed),
     clientUpdatedAt: Math.trunc(Number(session.clientUpdatedAt || Date.now())),
@@ -231,6 +233,7 @@ function docToSessionRecord(snap) {
     currentIndex: Number(d.currentIndex || 0),
     answersByQuestion,
     revealedNumbers: Array.isArray(d.revealedNumbers) ? d.revealedNumbers.map(Number) : [],
+    deferredNumbers: Array.isArray(d.deferredNumbers) ? d.deferredNumbers.map(Number) : [],
     displayLanguage: String(d.displayLanguage || 'EN'),
     completed: Boolean(d.completed),
     createdAt: createdMs,

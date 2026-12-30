@@ -101,6 +101,7 @@ function migrateSessionsStorage(raw) {
     out[id] = {
       ...s,
       examId: String(s.examId || DEFAULT_EXAM_ID).trim() || DEFAULT_EXAM_ID,
+      deferredNumbers: Array.isArray(s.deferredNumbers) ? s.deferredNumbers.map(Number) : [],
     };
   }
   return out;
@@ -223,6 +224,7 @@ const ICONS = {
   chevronUp: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m18 15-6-6-6 6"/></svg>`,
   school: `<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 10v6M2 10l10-5 10 5-10 5z"/><path d="M6 12v5c3 3 9 3 12 0v-5"/></svg>`,
   plus: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="M12 5v14"/></svg>`,
+  clock: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>`,
 };
 
 // --- IndexedDB Helpers for Custom Exams & Large comments.json Files ---
@@ -1606,6 +1608,7 @@ function createAndStartTest() {
     currentIndex: 0,
     answersByQuestion: {},
     revealedNumbers: [],
+    deferredNumbers: [],
     displayLanguage: DisplayLanguage.EN,
     completed: false,
     createdAt: now,
@@ -1706,6 +1709,117 @@ function goToQuestionIndex(index) {
   render({ scrollTop: true });
 }
 
+function getSessionDeferredCount(session, questions) {
+  if (!session) return 0;
+  const deferredSet = new Set(session.deferredNumbers || []);
+  const revealedSet = new Set(session.revealedNumbers || []);
+  const list = questions || (session.questionNumbers || []).map((n) => state.bank?.questionsByNumber.get(n)).filter(Boolean);
+  return list.filter((q) => {
+    const isRevealedPractice = session.mode === TestMode.PRACTICE && revealedSet.has(q.number);
+    return !isRevealedPractice && deferredSet.has(q.number);
+  }).length;
+}
+
+function getQuestionMapStatus(session, question, examId) {
+  const ans = session.answersByQuestion?.[String(question.number)] || '';
+  const ansSet = selectionToSet(ans);
+  const isComplete = ansSet.size >= question.requiredSelectionCount;
+  const isDeferred = (session.deferredNumbers || []).includes(question.number);
+  const isRevealed = (session.revealedNumbers || []).includes(question.number);
+  const override = getExamProgressRecord(examId, question.number)?.manualOverride || ManualOverride.NONE;
+  const effectiveCorrect =
+    override === ManualOverride.FORCED_CORRECT
+      ? true
+      : override === ManualOverride.FORCED_FAILED
+        ? false
+        : isSelectionCorrect(question, ans);
+
+  if (session.mode === TestMode.PRACTICE) {
+    if (isRevealed && effectiveCorrect) return 'correct';
+    if (isRevealed && !effectiveCorrect) return 'wrong';
+    if (isDeferred || Boolean(ans)) return 'deferred';
+    return 'unseen';
+  }
+  if (isDeferred) return 'deferred';
+  if (isComplete && effectiveCorrect) return 'correct';
+  if (isComplete && !effectiveCorrect) return 'wrong';
+  if (Boolean(ans)) return 'deferred';
+  return 'unseen';
+}
+
+function goNextQuestion() {
+  const session = state.sessionsById[state.activeSessionId];
+  if (!session || !session.questionNumbers.length) return;
+  if (session.currentIndex >= session.questionNumbers.length - 1) return;
+  const qNum = session.questionNumbers[session.currentIndex];
+  const question = state.bank?.questionsByNumber.get(qNum);
+  const nextIndex = session.currentIndex + 1;
+  const isRevealed = (session.revealedNumbers || []).includes(qNum);
+  let shouldDefer = false;
+  if (question) {
+    if (session.mode === TestMode.PRACTICE) {
+      shouldDefer = !isRevealed;
+    } else {
+      const selectedSet = selectionToSet(session.answersByQuestion?.[String(qNum)] || '');
+      shouldDefer = selectedSet.size < question.requiredSelectionCount;
+    }
+  }
+  if (shouldDefer) {
+    deferSessionQuestion(qNum, nextIndex);
+  } else {
+    goToQuestionIndex(nextIndex);
+  }
+}
+
+function deferSessionQuestion(questionNumber, advanceToIndex = null) {
+  const session = state.sessionsById[state.activeSessionId];
+  if (!session || session.completed || !session.questionNumbers.length) return;
+  const revealedSet = new Set(session.revealedNumbers || []);
+  const deferredSet = new Set(session.deferredNumbers || []);
+  let changed = false;
+  if (session.mode !== TestMode.PRACTICE || !revealedSet.has(questionNumber)) {
+    if (!deferredSet.has(questionNumber)) {
+      deferredSet.add(questionNumber);
+      changed = true;
+    }
+  }
+  const targetIndex =
+    advanceToIndex === null
+      ? session.currentIndex
+      : Math.max(0, Math.min(advanceToIndex, session.questionNumbers.length - 1));
+  if (!changed && targetIndex === session.currentIndex) return;
+  const updated = {
+    ...session,
+    deferredNumbers: Array.from(deferredSet).sort((a, b) => a - b),
+    currentIndex: targetIndex,
+    clientUpdatedAt: Date.now(),
+  };
+  state.sessionsById[session.sessionId] = updated;
+  saveStorage();
+  pushSessionInBackground(updated);
+  if (advanceToIndex === null) {
+    showToast(`Pregunta #${questionNumber} marcada para responder más tarde.`);
+  }
+  render({ scrollTop: targetIndex !== session.currentIndex });
+}
+
+function unmarkDeferredQuestion(questionNumber) {
+  const session = state.sessionsById[state.activeSessionId];
+  if (!session || session.completed) return;
+  const deferredSet = new Set(session.deferredNumbers || []);
+  if (!deferredSet.delete(questionNumber)) return;
+  const updated = {
+    ...session,
+    deferredNumbers: Array.from(deferredSet).sort((a, b) => a - b),
+    clientUpdatedAt: Date.now(),
+  };
+  state.sessionsById[session.sessionId] = updated;
+  saveStorage();
+  pushSessionInBackground(updated);
+  showToast(`Pregunta #${questionNumber} quitada de responder más tarde.`);
+  render();
+}
+
 function checkPracticeAnswer(questionNumber) {
   const session = state.sessionsById[state.activeSessionId];
   const question = state.bank?.questionsByNumber.get(questionNumber);
@@ -1714,8 +1828,10 @@ function checkPracticeAnswer(questionNumber) {
   const examId = session.examId || state.selectedExamId || DEFAULT_EXAM_ID;
   const now = Date.now();
   const revealedSet = new Set(session.revealedNumbers || []);
+  const deferredSet = new Set(session.deferredNumbers || []);
   const alreadyRevealed = revealedSet.has(questionNumber);
   revealedSet.add(questionNumber);
+  deferredSet.delete(questionNumber);
 
   // Ensure comments remain strictly collapsed when checking a question
   state.commentsUi.expanded[`practice_${questionNumber}`] = false;
@@ -1723,6 +1839,7 @@ function checkPracticeAnswer(questionNumber) {
   const updatedSession = {
     ...session,
     revealedNumbers: Array.from(revealedSet).sort((a, b) => a - b),
+    deferredNumbers: Array.from(deferredSet).sort((a, b) => a - b),
     clientUpdatedAt: now,
   };
   state.sessionsById[session.sessionId] = updatedSession;
@@ -2816,16 +2933,36 @@ function renderActiveTestScreen() {
   const question = questions[safeIdx];
   const total = questions.length;
   const answeredCount = questions.filter((q) => Boolean(session.answersByQuestion[String(q.number)])).length;
+  const deferredCount = getSessionDeferredCount(session, questions);
   const selectedNorm = session.answersByQuestion[String(question.number)] || '';
   const selectedSet = selectionToSet(selectedNorm);
   const isPracticeRevealed =
     session.mode === TestMode.PRACTICE && (session.revealedNumbers || []).includes(question.number);
+  const isCurrentDeferred = !isPracticeRevealed && (session.deferredNumbers || []).includes(question.number);
   const isLast = safeIdx === total - 1;
   const progressRec = getExamProgressRecord(examId, question.number);
   const currentOverride = progressRec?.manualOverride || ManualOverride.NONE;
   const canCheckPractice = selectedSet.size >= question.requiredSelectionCount;
+  const isPremarkedMode =
+    (session.mode === TestMode.PRACTICE && !isPracticeRevealed) ||
+    isCurrentDeferred ||
+    (selectedSet.size > 0 && selectedSet.size < question.requiredSelectionCount);
   const lang = hasSpanish ? (session.displayLanguage || DisplayLanguage.EN) : DisplayLanguage.EN;
   const progressPct = Math.round(((safeIdx + 1) / total) * 100);
+
+  const deferredBadgeHtml = isCurrentDeferred
+    ? `<span class="tag-chip tag-deferred">${ICONS.clock.replace('width="18" height="18"', 'width="14" height="14"')}<span>Más tarde</span></span>`
+    : '';
+
+  const deferredConfirmBannerHtml =
+    isCurrentDeferred && session.mode === TestMode.EXAM && canCheckPractice
+      ? `
+        <div class="deferred-banner">
+          <span>Tienes una respuesta premarcada para más tarde.</span>
+          <button type="button" class="btn btn-text" style="min-height:48px;" data-action="unmark-deferred" data-q="${question.number}">Confirmar</button>
+        </div>
+      `
+      : '';
 
   const overrideBadgeHtml =
     currentOverride !== ManualOverride.NONE
@@ -2848,17 +2985,25 @@ function renderActiveTestScreen() {
     .map((ch) => {
       const isSelected = selectedSet.has(ch.key);
       const isWinner = winnerSet.has(ch.key);
+      const isPremarkedSelected = isSelected && !isPracticeRevealed && isPremarkedMode;
       let cls = 'choice-card';
       if (isPracticeRevealed && isWinner) cls += ' revealed-winner';
       else if (isPracticeRevealed && isSelected && !isWinner) cls += ' revealed-wrong';
+      else if (isPremarkedSelected) cls += ' premarked';
       else if (isSelected) cls += ' selected';
 
       const text = lang === DisplayLanguage.EN ? ch.textEn : ch.textEs;
+      const trailingHtml =
+        isPracticeRevealed && isWinner
+          ? `<span class="color-secondary" style="flex-shrink:0;">${ICONS.check}</span>`
+          : isPremarkedSelected
+            ? `<span style="flex-shrink:0;color:var(--deferred-on-container);" title="Respuesta premarcada">${ICONS.clock}</span>`
+            : '';
       return `
         <button type="button" class="${cls}" data-action="toggle-choice" data-key="${escapeHtml(ch.key)}">
           <span class="choice-letter">${escapeHtml(ch.key)}</span>
           <span class="choice-text">${escapeHtml(text)}</span>
-          ${isPracticeRevealed && isWinner ? `<span class="color-secondary" style="flex-shrink:0;">${ICONS.check}</span>` : ''}
+          ${trailingHtml}
         </button>
       `;
     })
@@ -2908,12 +3053,34 @@ function renderActiveTestScreen() {
     `;
   }
 
+  const deferTopRowHtml = !isPracticeRevealed
+    ? `
+      <div class="bottom-bar-row">
+        <button type="button" class="btn btn-deferred ${isCurrentDeferred ? 'active' : ''}" style="flex:1;" data-action="defer-question">
+          ${ICONS.clock}
+          <span>${isCurrentDeferred && isLast ? 'Guardada para más tarde' : 'Responder más tarde'}</span>
+        </button>
+        ${session.mode === TestMode.EXAM && !isLast
+          ? `<button type="button" class="btn btn-outlined" data-action="open-finish-dialog">Terminar</button>`
+          : ''}
+      </div>
+    `
+    : '';
+
   let primaryBottomActionHtml = '';
   if (session.mode === TestMode.PRACTICE && !isPracticeRevealed) {
     primaryBottomActionHtml = `
       <button type="button" class="btn btn-primary" style="flex:1;" ${!canCheckPractice ? 'disabled' : ''} data-action="check-practice">
-        Comprobar respuesta
+        Comprobar
       </button>
+      ${!isLast
+        ? `<button type="button" class="btn btn-outlined" data-action="next-question">
+             <span>Siguiente</span>
+             ${ICONS.arrowForward}
+           </button>`
+        : `<button type="button" class="btn btn-secondary" data-action="finish-test">
+             <span>Finalizar</span>
+           </button>`}
     `;
   } else if (!isLast) {
     primaryBottomActionHtml = `
@@ -2925,7 +3092,7 @@ function renderActiveTestScreen() {
   } else {
     const remaining = total - answeredCount;
     primaryBottomActionHtml = `
-      <button type="button" class="btn btn-secondary" style="flex:1;" data-action="${remaining > 0 && session.mode === TestMode.EXAM ? 'open-finish-dialog' : 'finish-test'}">
+      <button type="button" class="btn btn-secondary" style="flex:1;" data-action="${(remaining > 0 || deferredCount > 0) && session.mode === TestMode.EXAM ? 'open-finish-dialog' : 'finish-test'}">
         ${ICONS.checkCircle}
         <span>Finalizar examen</span>
       </button>
@@ -2933,6 +3100,7 @@ function renderActiveTestScreen() {
   }
 
   const promptText = lang === DisplayLanguage.EN ? question.textEn : question.textEs;
+  const subtitleText = `Pregunta #${question.number} · ${TEST_MODE_META[session.mode]?.labelEs || session.mode}${deferredCount > 0 ? ` · ${deferredCount} más tarde` : ''}`;
 
   return {
     ambient: false,
@@ -2943,7 +3111,7 @@ function renderActiveTestScreen() {
             <button type="button" class="icon-btn" title="Pausar y volver al inicio" aria-label="Pausar y volver al inicio" data-action="go-home">${ICONS.close}</button>
             <div class="top-titles">
               <div class="mono-stat">${safeIdx + 1} / ${total}</div>
-              <div class="top-subtitle">Pregunta #${question.number} · ${escapeHtml(TEST_MODE_META[session.mode]?.labelEs || session.mode)}</div>
+              <div class="top-subtitle">${escapeHtml(subtitleText)}</div>
             </div>
           </div>
           <div class="top-actions">
@@ -2962,8 +3130,10 @@ function renderActiveTestScreen() {
           <div class="badge-row">
             <span class="tag-chip tag-primary mono-badge">#${question.number}</span>
             ${question.isMultiSelect ? `<span class="tag-chip tag-tertiary">Elige ${question.requiredSelectionCount} opciones</span>` : ''}
+            ${deferredBadgeHtml}
             ${overrideBadgeHtml}
           </div>
+          ${deferredConfirmBannerHtml}
           ${diagramNoticeHtml}
           <p class="question-prompt">${escapeHtml(promptText)}</p>
         </section>
@@ -2977,13 +3147,13 @@ function renderActiveTestScreen() {
 
       <div class="bottom-bar">
         <div class="bottom-bar-inner">
-          <button type="button" class="btn btn-outlined" ${safeIdx <= 0 ? 'disabled' : ''} aria-label="Anterior" data-action="prev-question">
-            ${ICONS.arrowBack}
-          </button>
-          ${primaryBottomActionHtml}
-          ${session.mode === TestMode.EXAM && !isLast
-            ? `<button type="button" class="btn btn-outlined" data-action="open-finish-dialog">Terminar</button>`
-            : ''}
+          ${deferTopRowHtml}
+          <div class="bottom-bar-row">
+            <button type="button" class="btn btn-outlined" ${safeIdx <= 0 ? 'disabled' : ''} aria-label="Anterior" data-action="prev-question">
+              ${ICONS.arrowBack}
+            </button>
+            ${primaryBottomActionHtml}
+          </div>
         </div>
       </div>
     `,
@@ -3343,19 +3513,34 @@ function renderModal() {
     `;
   } else if (state.modal === 'grid') {
     const session = state.sessionsById[state.activeSessionId];
-    const total = session?.questionNumbers.length || 0;
-    const answered = Object.keys(session?.answersByQuestion || {}).length;
+    const examId = session?.examId || state.selectedExamId || DEFAULT_EXAM_ID;
+    const questions = (session?.questionNumbers || [])
+      .map((n) => state.bank?.questionsByNumber.get(n))
+      .filter(Boolean);
+    const total = questions.length;
+    const statuses = questions.map((q) => getQuestionMapStatus(session, q, examId));
+    const correctCount = statuses.filter((s) => s === 'correct').length;
+    const wrongCount = statuses.filter((s) => s === 'wrong').length;
+    const deferredCount = statuses.filter((s) => s === 'deferred').length;
+    const unseenCount = statuses.filter((s) => s === 'unseen').length;
+
     contentHtml = `
       <div style="display:flex;align-items:center;justify-content:space-between;">
-        <h2 class="top-title">Mapa de preguntas (${answered}/${total} respondidas)</h2>
+        <h2 class="top-title">Mapa de preguntas (${correctCount + wrongCount}/${total} corregidas)</h2>
         <button type="button" class="icon-btn" aria-label="Cerrar" data-action="close-modal">${ICONS.close}</button>
       </div>
+      <div class="map-legend">
+        <span class="map-legend-item"><span class="map-legend-dot correct"></span>Correcta (${correctCount})</span>
+        <span class="map-legend-item"><span class="map-legend-dot wrong"></span>Errónea (${wrongCount})</span>
+        <span class="map-legend-item"><span class="map-legend-dot deferred"></span>Más tarde (${deferredCount})</span>
+        <span class="map-legend-item"><span class="map-legend-dot unseen"></span>Sin ver (${unseenCount})</span>
+      </div>
       <div class="question-grid">
-        ${(session?.questionNumbers || [])
-          .map((qNum, idx) => {
+        ${questions
+          .map((_, idx) => {
             const isCurr = idx === session.currentIndex;
-            const isAns = Boolean(session.answersByQuestion[String(qNum)]);
-            const cls = isCurr ? 'grid-cell current' : isAns ? 'grid-cell answered' : 'grid-cell';
+            const status = statuses[idx];
+            const cls = `grid-cell ${status}${isCurr ? ' current' : ''}`;
             return `<button type="button" class="${cls}" data-action="grid-jump" data-idx="${idx}">${idx + 1}</button>`;
           })
           .join('')}
@@ -3363,15 +3548,25 @@ function renderModal() {
     `;
   } else if (state.modal === 'finish') {
     const session = state.sessionsById[state.activeSessionId];
+    const questions = (session?.questionNumbers || [])
+      .map((n) => state.bank?.questionsByNumber.get(n))
+      .filter(Boolean);
     const total = session?.questionNumbers.length || 0;
     const answered = Object.keys(session?.answersByQuestion || {}).length;
     const unanswered = total - answered;
+    const deferredTotal = getSessionDeferredCount(session, questions);
+    const finishMessage =
+      deferredTotal > 0 && unanswered > 0
+        ? `Tienes ${deferredTotal} pregunta(s) para responder más tarde y ${unanswered} sin responder de ${total}. Al finalizar verás la corrección completa y los votos de la comunidad.`
+        : deferredTotal > 0
+          ? `Tienes ${deferredTotal} pregunta(s) marcadas para responder más tarde de ${total}. Al finalizar verás la corrección completa y los votos de la comunidad.`
+          : unanswered > 0
+            ? `Tienes ${unanswered} pregunta(s) sin responder de ${total}. Al finalizar verás la corrección completa y los votos de la comunidad.`
+            : `Has respondido las ${total} preguntas. ¿Quieres pasar al resumen y corrección?`;
     contentHtml = `
       <h2 class="top-title">¿Finalizar examen ahora?</h2>
       <p style="margin:0;font-size:14px;color:var(--on-surface-variant);">
-        ${unanswered > 0
-          ? `Tienes ${unanswered} pregunta(s) sin responder de ${total}. Al finalizar verás la corrección completa y los votos de la comunidad.`
-          : `Has respondido las ${total} preguntas. ¿Quieres pasar al resumen y corrección?`}
+        ${escapeHtml(finishMessage)}
       </p>
       <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:4px;">
         <button type="button" class="btn btn-text" data-action="close-modal">Seguir en el test</button>
@@ -3928,8 +4123,23 @@ document.addEventListener('click', async (e) => {
       break;
     }
     case 'next-question': {
+      goNextQuestion();
+      break;
+    }
+    case 'defer-question': {
       const session = state.sessionsById[state.activeSessionId];
-      if (session) goToQuestionIndex(session.currentIndex + 1);
+      const qNum = session?.questionNumbers[session.currentIndex];
+      if (session && qNum != null) {
+        const nextIdx =
+          session.currentIndex < session.questionNumbers.length - 1
+            ? session.currentIndex + 1
+            : null;
+        deferSessionQuestion(qNum, nextIdx);
+      }
+      break;
+    }
+    case 'unmark-deferred': {
+      unmarkDeferredQuestion(Number(target.dataset.q));
       break;
     }
     case 'check-practice': {

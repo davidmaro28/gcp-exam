@@ -20,6 +20,12 @@
   --error-container: #FAD2CF;
   --on-error-container: #5F0A08;
 
+  --deferred-container: #FFF7B8;
+  --deferred-on-container: #594200;
+  --deferred-border: #E0B400;
+  --deferred-badge: #EAB308;
+  --deferred-on-badge: #3B2B00;
+
   --background: #F6F8FC;
   --on-background: #111827;
   --surface: #FFFFFF;
@@ -65,6 +71,12 @@
     --error-container: #8C1D18;
     --on-error-container: #FAD2CF;
 
+    --deferred-container: #4A3D00;
+    --deferred-on-container: #FFF1A8;
+    --deferred-border: #F2C94C;
+    --deferred-badge: #D4A000;
+    --deferred-on-badge: #231900;
+
     --background: #0C121A;
     --on-background: #E6EDF6;
     --surface: #131B26;
@@ -100,6 +112,12 @@
   --on-error: #601410;
   --error-container: #8C1D18;
   --on-error-container: #FAD2CF;
+
+  --deferred-container: #4A3D00;
+  --deferred-on-container: #FFF1A8;
+  --deferred-border: #F2C94C;
+  --deferred-badge: #D4A000;
+  --deferred-on-badge: #231900;
 
   --background: #0C121A;
   --on-background: #E6EDF6;
@@ -253,7 +271,7 @@ button, input, textarea {
 }
 
 .main-content.with-bottom-bar {
-  padding-bottom: calc(96px + env(safe-area-inset-bottom, 0px));
+  padding-bottom: calc(144px + env(safe-area-inset-bottom, 0px));
 }
 
 /* Icon Buttons & Badges */
@@ -567,6 +585,19 @@ button, input, textarea {
   background: color-mix(in srgb, var(--primary) 8%, transparent);
 }
 
+.btn-deferred {
+  background: color-mix(in srgb, var(--deferred-container) 48%, var(--surface));
+  border-color: var(--deferred-border);
+  color: var(--deferred-on-container);
+}
+.btn-deferred:hover:not(:disabled) {
+  background: var(--deferred-container);
+}
+.btn-deferred.active {
+  background: var(--deferred-container);
+  border-width: 1.5px;
+}
+
 /* Filter Chips & Rows */
 .chip-row {
   display: flex;
@@ -732,7 +763,32 @@ button, input, textarea {
 .tag-tertiary { background: var(--tertiary-container); color: var(--on-tertiary-container); }
 .tag-secondary { background: var(--secondary-container); color: var(--on-secondary-container); }
 .tag-error { background: var(--error-container); color: var(--on-error-container); }
+.tag-deferred {
+  background: var(--deferred-container);
+  color: var(--deferred-on-container);
+  border: 1px solid var(--deferred-border);
+  gap: 4px;
+}
 .tag-neutral { background: var(--surface-variant); color: var(--on-surface-variant); }
+
+.deferred-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 12px;
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--deferred-container) 72%, var(--surface));
+  border: 1px solid var(--deferred-border);
+  color: var(--deferred-on-container);
+  font-size: 12.5px;
+}
+
+.deferred-banner .btn-text {
+  color: var(--deferred-on-container);
+  font-weight: 700;
+  flex-shrink: 0;
+}
 
 .question-prompt {
   font-size: 16px;
@@ -772,6 +828,11 @@ button, input, textarea {
   border: 1.5px solid var(--primary);
 }
 
+.choice-card.premarked {
+  background: var(--deferred-container);
+  border: 1.5px solid var(--deferred-border);
+}
+
 .choice-card.revealed-winner {
   background: color-mix(in srgb, var(--secondary-container) 72%, var(--surface));
   border: 1.5px solid var(--secondary);
@@ -802,6 +863,11 @@ button, input, textarea {
   color: var(--on-primary);
 }
 
+.choice-card.premarked .choice-letter {
+  background: var(--deferred-badge);
+  color: var(--deferred-on-badge);
+}
+
 .choice-card.revealed-winner .choice-letter {
   background: var(--secondary);
   color: var(--on-secondary);
@@ -820,8 +886,13 @@ button, input, textarea {
   white-space: pre-wrap;
 }
 
-.choice-card.selected .choice-text {
+.choice-card.selected .choice-text,
+.choice-card.premarked .choice-text {
   font-weight: 500;
+}
+
+.choice-card.premarked .choice-text {
+  color: var(--deferred-on-container);
 }
 
 /* Feedback Banner & Community Votes */
@@ -934,10 +1005,22 @@ button, input, textarea {
 .bottom-bar-inner {
   max-width: 680px;
   margin: 0 auto;
-  padding: 12px 16px calc(12px + env(safe-area-inset-bottom, 0px));
+  padding: 10px 16px calc(10px + env(safe-area-inset-bottom, 0px));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.bottom-bar-row {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
+  width: 100%;
+}
+
+.bottom-bar-row .btn {
+  padding: 0 12px;
+  white-space: nowrap;
 }
 
 /* Inputs */
@@ -1017,9 +1100,52 @@ button, input, textarea {
   gap: 8px;
 }
 
+.map-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  align-items: center;
+}
+
+.map-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--on-surface-variant);
+}
+
+.map-legend-dot {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 1px solid transparent;
+  flex-shrink: 0;
+}
+
+.map-legend-dot.correct {
+  background: var(--secondary-container);
+  border-color: var(--secondary);
+}
+
+.map-legend-dot.wrong {
+  background: var(--error-container);
+  border-color: var(--error);
+}
+
+.map-legend-dot.deferred {
+  background: var(--deferred-container);
+  border-color: var(--deferred-border);
+}
+
+.map-legend-dot.unseen {
+  background: var(--surface-variant);
+  border-color: var(--outline-variant);
+}
+
 .grid-cell {
   min-height: 48px;
-  border: none;
+  border: 1px solid transparent;
   border-radius: 12px;
   font-family: var(--font-mono);
   font-weight: 600;
@@ -1029,14 +1155,26 @@ button, input, textarea {
   color: var(--on-surface-variant);
 }
 
-.grid-cell.answered {
+.grid-cell.answered,
+.grid-cell.correct {
   background: var(--secondary-container);
   color: var(--on-secondary-container);
 }
 
+.grid-cell.wrong {
+  background: var(--error-container);
+  color: var(--on-error-container);
+}
+
+.grid-cell.deferred {
+  background: var(--deferred-container);
+  color: var(--deferred-on-container);
+  border-color: var(--deferred-border);
+}
+
 .grid-cell.current {
-  background: var(--primary);
-  color: var(--on-primary);
+  border: 2.5px solid var(--primary);
+  font-weight: 700;
 }
 
 /* Toast / Snackbar */
@@ -1108,7 +1246,7 @@ button, input, textarea {
 
 @media (max-width: 520px) {
   .main-content { padding: 14px 14px 28px; }
-  .main-content.with-bottom-bar { padding-bottom: 92px; }
+  .main-content.with-bottom-bar { padding-bottom: 140px; }
   .override-row { grid-template-columns: 1fr; }
   .metrics-grid { gap: 4px; }
   .metric-value { font-size: 22px; }
