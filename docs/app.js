@@ -7,6 +7,8 @@ import {
   deduplicateExamList,
   DisplayLanguage,
   effectiveStatus,
+  extractAvailableTopics,
+  filterQuestionsByTopics,
   findMatchingBundledExam,
   isInFailedPool,
   isSelectionCorrect,
@@ -17,6 +19,7 @@ import {
   mergeSessionsMaps,
   migrateExamIdInStateMaps,
   normalizeSelection,
+  normalizeTopicId,
   parseCommentsJson,
   PART_LABELS_ES,
   POOL_LABELS_ES,
@@ -25,6 +28,7 @@ import {
   QuestionOutcomeStatus,
   sanitizeExamId,
   SelectionType,
+  selectQuestionsForSession,
   selectionToSet,
   TEST_MODE_META,
   TestMode,
@@ -144,6 +148,7 @@ const state = {
 
   // Config Screen State
   config: {
+    examId: null,
     selectedPool: PoolType.ALL,
     previousPoolBeforeUnanswered: PoolType.ALL,
     selectedStrategy: SelectionType.RANDOM,
@@ -152,6 +157,9 @@ const state = {
     useCustomCount: false,
     customCountText: '15',
     shuffleAllQuestions: false,
+    recentFirst: false,
+    randomizeSelection: true,
+    selectedTopics: [],
     error: null,
   },
 
@@ -1478,7 +1486,12 @@ function pushReportInBackground(report) {
 // --- Domain Mutations ---
 
 function openConfigurator(presetPool = null, presetRandom = null) {
+  const examId = state.selectedExamId || state.bank?.examId || DEFAULT_EXAM_ID;
   state.config.error = null;
+  if (state.config.examId !== examId) {
+    state.config.examId = examId;
+    state.config.selectedTopics = [];
+  }
   if (presetPool !== null) {
     state.config.selectedPool = presetPool;
     state.config.previousPoolBeforeUnanswered =
@@ -1489,44 +1502,72 @@ function openConfigurator(presetPool = null, presetRandom = null) {
   }
   if (presetRandom !== null) {
     state.config.selectedStrategy = presetRandom ? SelectionType.RANDOM : SelectionType.ALL_QUESTIONS;
+    if (presetRandom) state.config.randomizeSelection = true;
   } else {
     state.config.selectedStrategy = SelectionType.RANDOM;
+    state.config.randomizeSelection = true;
   }
   state.route = 'config';
   render({ scrollTop: true });
 }
 
-function shuffleArray(arr) {
-  const copy = [...arr];
-  for (let i = copy.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [copy[i], copy[j]] = [copy[j], copy[i]];
+function getPoolQuestions(examId, poolType) {
+  const eligible = state.bank?.eligibleQuestions || [];
+  if (poolType === PoolType.ALL) return eligible;
+  if (poolType === PoolType.FAILED_ONLY) {
+    return eligible.filter((q) => isInFailedPool(getExamProgressRecord(examId, q.number)));
   }
-  return copy;
+  if (poolType === PoolType.UNANSWERED_ONLY) {
+    return eligible.filter((q) => isUnanswered(getExamProgressRecord(examId, q.number)));
+  }
+  return eligible;
+}
+
+function getConfigTopicContext(examId) {
+  const eligible = state.bank?.eligibleQuestions || [];
+  const availableTopics = extractAvailableTopics(eligible);
+  const canFilterTopics = availableTopics.length > 1;
+  const activeSelected = canFilterTopics
+    ? (state.config.selectedTopics || []).filter((t) => availableTopics.includes(t))
+    : [];
+  const poolQuestions = getPoolQuestions(examId, state.config.selectedPool);
+  const topicCounts = {};
+  for (const t of availableTopics) topicCounts[t] = 0;
+  for (const q of poolQuestions) {
+    const t = normalizeTopicId(q?.topic);
+    topicCounts[t] = (topicCounts[t] || 0) + 1;
+  }
+  const candidatePool = canFilterTopics
+    ? filterQuestionsByTopics(poolQuestions, activeSelected)
+    : poolQuestions;
+  return { availableTopics, canFilterTopics, activeSelected, poolQuestions, topicCounts, candidatePool };
 }
 
 function createAndStartTest() {
   if (!state.bank) return;
   const examId = state.selectedExamId || state.bank.examId || DEFAULT_EXAM_ID;
-  const { selectedPool, selectedStrategy, selectedMode, useCustomCount, customCountText, presetCount, shuffleAllQuestions } = state.config;
-  const eligible = state.bank.eligibleQuestions;
-
-  let candidatePool = [];
-  if (selectedPool === PoolType.ALL) {
-    candidatePool = eligible;
-  } else if (selectedPool === PoolType.FAILED_ONLY) {
-    candidatePool = eligible.filter((q) => isInFailedPool(getExamProgressRecord(examId, q.number)));
-  } else if (selectedPool === PoolType.UNANSWERED_ONLY) {
-    candidatePool = eligible.filter((q) => isUnanswered(getExamProgressRecord(examId, q.number)));
-  }
+  const {
+    selectedPool,
+    selectedStrategy,
+    selectedMode,
+    useCustomCount,
+    customCountText,
+    presetCount,
+    shuffleAllQuestions,
+    recentFirst,
+    randomizeSelection,
+  } = state.config;
+  const { candidatePool, activeSelected } = getConfigTopicContext(examId);
 
   if (candidatePool.length === 0) {
     state.config.error =
-      selectedPool === PoolType.FAILED_ONLY
-        ? 'No hay preguntas falladas en tu historial todavía.'
-        : selectedPool === PoolType.UNANSWERED_ONLY
-          ? 'Ya has contestado todas las preguntas del banco (OK o KO).'
-          : 'No hay preguntas disponibles.';
+      activeSelected.length > 0
+        ? 'No hay preguntas disponibles para los topics y el filtro seleccionados.'
+        : selectedPool === PoolType.FAILED_ONLY
+          ? 'No hay preguntas falladas en tu historial todavía.'
+          : selectedPool === PoolType.UNANSWERED_ONLY
+            ? 'Ya has contestado todas las preguntas del banco (OK o KO).'
+            : 'No hay preguntas disponibles.';
     render();
     return;
   }
@@ -1534,12 +1575,14 @@ function createAndStartTest() {
   const parsedCustom = Math.max(1, parseInt(customCountText, 10) || 1);
   const requestedCount = useCustomCount ? parsedCustom : presetCount;
 
-  const selectedQuestions =
-    selectedStrategy === SelectionType.RANDOM
-      ? shuffleArray(candidatePool).slice(0, Math.min(requestedCount, candidatePool.length))
-      : shuffleAllQuestions
-        ? shuffleArray(candidatePool)
-        : candidatePool;
+  const selectedQuestions = selectQuestionsForSession({
+    candidatePool,
+    selectionType: selectedStrategy,
+    requestedCount,
+    shuffleAllQuestions,
+    recentFirst,
+    randomizeSelection,
+  });
 
   const now = Date.now();
   // Close older incomplete sessions for THIS exam locally & remotely
@@ -2360,12 +2403,23 @@ function renderHomeScreen() {
       `
       : '';
 
+  const isAceExam = String(examId).toLowerCase() === 'ace';
+  const aceOrderNoticeHtml = isAceExam
+    ? `
+      <div class="notice-box tertiary">
+        <span style="flex-shrink:0;">${ICONS.info}</span>
+        <span><strong>Nota sobre ACE:</strong> este examen aún no se ha actualizado con el orden correcto de las preguntas.</span>
+      </div>
+    `
+    : '';
+
   return {
     ambient: true,
     html: `
       ${topBar}
       <main class="main-content">
         ${resumeHtml}
+        ${aceOrderNoticeHtml}
 
         <section class="card">
           <div class="metrics-grid">
@@ -2479,15 +2533,13 @@ function renderHomeScreen() {
 
 function renderConfigScreen() {
   const examId = state.selectedExamId || DEFAULT_EXAM_ID;
+  const isAceExam = String(examId).toLowerCase() === 'ace';
   const metrics = getComputedMetrics(examId);
   const cfg = state.config;
   const onlyUnansweredChecked = cfg.selectedPool === PoolType.UNANSWERED_ONLY;
-  const availablePoolCount =
-    cfg.selectedPool === PoolType.ALL
-      ? metrics.eligibleCount
-      : cfg.selectedPool === PoolType.FAILED_ONLY
-        ? metrics.failedCount
-        : metrics.unansweredCount;
+  const { availableTopics, canFilterTopics, activeSelected, topicCounts, candidatePool } =
+    getConfigTopicContext(examId);
+  const availablePoolCount = candidatePool.length;
 
   const parsedCustom = Math.max(1, parseInt(cfg.customCountText, 10) || 1);
   const requestedCount = cfg.useCustomCount ? parsedCustom : cfg.presetCount;
@@ -2495,10 +2547,69 @@ function renderConfigScreen() {
     cfg.selectedStrategy === SelectionType.RANDOM
       ? Math.min(requestedCount, Math.max(0, availablePoolCount))
       : availablePoolCount;
+  const recentWindowSize =
+    effectiveCount > 0 ? Math.min(effectiveCount * 2, availablePoolCount) : 0;
 
   const excludedCount = state.bank?.excludedQuestions.length || 0;
   const hasSpanish = state.bank?.hasSpanishTranslation !== false;
   const infoText = `${hasSpanish ? 'Idioma principal: inglés (puedes cambiar a castellano en cualquier pregunta sin salir del test).' : 'Idioma del banco: inglés.'}${excludedCount > 0 ? ` ${excludedCount} preguntas empatadas o sin votos excluidas.` : ''}`;
+
+  const topicFilterHtml = canFilterTopics
+    ? `
+        <section class="card">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+            <h2 class="section-title" style="margin:0;">Topics</h2>
+            <span style="font-size:12px;color:var(--on-surface-variant);">
+              ${activeSelected.length === 0 ? 'Todos seleccionados' : `${activeSelected.length} topic(s) activo(s)`}
+            </span>
+          </div>
+          <p style="margin:0;font-size:12.5px;color:var(--on-surface-variant);">
+            Elige uno o varios topics para filtrar las preguntas. Puedes combinarlo con las preguntas más recientes.
+          </p>
+          <div class="chip-row">
+            <button type="button" class="filter-chip ${activeSelected.length === 0 ? 'selected' : ''}" data-action="cfg-topic-all">
+              Todos (${availableTopics.reduce((acc, t) => acc + (topicCounts[t] || 0), 0)})
+            </button>
+            ${availableTopics
+              .map((topic) => {
+                const isSel = activeSelected.includes(topic);
+                const count = topicCounts[topic] || 0;
+                return `
+                  <button type="button" class="filter-chip ${isSel ? 'selected' : ''}" data-action="cfg-topic-toggle" data-topic="${escapeHtml(topic)}">
+                    Topic ${escapeHtml(topic)} (${count})
+                  </button>
+                `;
+              })
+              .join('')}
+          </div>
+          ${availablePoolCount === 0 && activeSelected.length > 0
+            ? `<p style="margin:0;font-size:12px;color:var(--error);">No hay preguntas que coincidan con los topics y el origen seleccionados.</p>`
+            : ''}
+        </section>
+      `
+    : '';
+
+  const randomHelperSubtitle = cfg.recentFirst
+    ? cfg.randomizeSelection
+      ? effectiveCount > 0
+        ? `Mezcla las ${recentWindowSize} más recientes (ventana 2×) y saca ${effectiveCount} al azar.`
+        : 'Mezcla el doble de las preguntas pedidas más recientes (ventana 2×).'
+      : effectiveCount > 0
+        ? `Saca exactamente las ${effectiveCount} más recientes en orden de mayor a menor nº.`
+        : 'Saca exactamente las X preguntas más recientes en orden descendente.'
+    : cfg.randomizeSelection
+      ? effectiveCount > 0
+        ? `Selecciona ${effectiveCount} preguntas al azar.`
+        : 'Selecciona las preguntas al azar.'
+      : effectiveCount > 0
+        ? `Saca las primeras ${effectiveCount} en orden numérico ascendente.`
+        : 'Saca las primeras X en orden numérico ascendente.';
+
+  const shuffleAllSubtitle = cfg.shuffleAllQuestions
+    ? 'Baraja todas las preguntas seleccionadas.'
+    : cfg.recentFirst
+      ? 'Desactivado ordena de más reciente a más antigua (mayor a menor nº).'
+      : 'Desactivado mantiene el orden numérico del examen.';
 
   return {
     ambient: false,
@@ -2550,11 +2661,35 @@ function renderConfigScreen() {
             : ''}
         </section>
 
+        ${topicFilterHtml}
+
         <section class="card">
           <h2 class="section-title">2. Selección y cantidad</h2>
+
+          <label class="switch-row">
+            <div style="flex:1;">
+              <div style="font-size:14px;font-weight:500;">Priorizar preguntas más recientes</div>
+              <div style="font-size:12px;color:var(--on-surface-variant);">
+                Ordena de forma inversa: a menor nº de pregunta, más antigua es.
+              </div>
+            </div>
+            <input type="checkbox" class="switch-input" ${cfg.recentFirst ? 'checked' : ''} data-action="cfg-recent-first" />
+          </label>
+
+          ${isAceExam
+            ? `
+              <div class="notice-box tertiary">
+                <span style="flex-shrink:0;">${ICONS.info}</span>
+                <span>Nota: el examen de ACE aún no se ha actualizado dejando el orden correcto de las preguntas.</span>
+              </div>
+            `
+            : ''}
+
+          <hr class="divider" />
+
           <div class="chip-row">
             <button type="button" class="filter-chip ${cfg.selectedStrategy === SelectionType.RANDOM ? 'selected' : ''}" data-action="cfg-strategy" data-strategy="RANDOM">
-              Selección aleatoria
+              Por cantidad
             </button>
             <button type="button" class="filter-chip ${cfg.selectedStrategy === SelectionType.ALL_QUESTIONS ? 'selected' : ''}" data-action="cfg-strategy" data-strategy="ALL_QUESTIONS">
               Todas las preguntas
@@ -2584,6 +2719,13 @@ function renderConfigScreen() {
                   </div>
                 `
                 : ''}
+              <label class="switch-row">
+                <div style="flex:1;">
+                  <div style="font-size:14px;font-weight:500;">Orden aleatorio${cfg.recentFirst ? ' (ventana 2×)' : ''}</div>
+                  <div id="cfg-random-helper" style="font-size:12px;color:var(--on-surface-variant);">${escapeHtml(randomHelperSubtitle)}</div>
+                </div>
+                <input type="checkbox" class="switch-input" ${cfg.randomizeSelection ? 'checked' : ''} data-action="cfg-randomize-selection" />
+              </label>
               ${availablePoolCount > 0 && availablePoolCount < requestedCount
                 ? `<p style="margin:0;font-size:12px;color:var(--tertiary);">Solo hay ${availablePoolCount} preguntas en este origen; se incluirán todas ellas.</p>`
                 : ''}
@@ -2592,7 +2734,7 @@ function renderConfigScreen() {
               <label class="switch-row">
                 <div style="flex:1;">
                   <div style="font-size:14px;font-weight:500;">Barajar orden completo</div>
-                  <div style="font-size:12px;color:var(--on-surface-variant);">Desactivado mantiene el orden numérico del examen.</div>
+                  <div style="font-size:12px;color:var(--on-surface-variant);">${escapeHtml(shuffleAllSubtitle)}</div>
                 </div>
                 <input type="checkbox" class="switch-input" ${cfg.shuffleAllQuestions ? 'checked' : ''} data-action="cfg-shuffle-all" />
               </label>
@@ -3732,6 +3874,24 @@ document.addEventListener('click', async (e) => {
       render();
       break;
     }
+    case 'cfg-topic-all':
+      state.config.selectedTopics = [];
+      state.config.error = null;
+      render();
+      break;
+    case 'cfg-topic-toggle': {
+      const topic = normalizeTopicId(target.dataset.topic);
+      const current = new Set(state.config.selectedTopics || []);
+      if (current.has(topic)) {
+        current.delete(topic);
+      } else {
+        current.add(topic);
+      }
+      state.config.selectedTopics = Array.from(current);
+      state.config.error = null;
+      render();
+      break;
+    }
     case 'cfg-strategy':
       state.config.selectedStrategy = target.dataset.strategy;
       render();
@@ -4036,6 +4196,12 @@ document.addEventListener('change', async (e) => {
   } else if (action === 'cfg-shuffle-all') {
     state.config.shuffleAllQuestions = Boolean(target.checked);
     render();
+  } else if (action === 'cfg-recent-first') {
+    state.config.recentFirst = Boolean(target.checked);
+    render();
+  } else if (action === 'cfg-randomize-selection') {
+    state.config.randomizeSelection = Boolean(target.checked);
+    render();
   }
 });
 
@@ -4044,19 +4210,33 @@ document.addEventListener('input', (e) => {
   if (target?.dataset?.action === 'cfg-custom-input') {
     const digits = String(target.value || '').replace(/\D/g, '').slice(0, 3);
     state.config.customCountText = digits;
+    const examId = state.selectedExamId || DEFAULT_EXAM_ID;
+    const { candidatePool } = getConfigTopicContext(examId);
+    const avail = candidatePool.length;
+    const req = Math.max(1, parseInt(digits, 10) || 1);
+    const eff = Math.min(req, Math.max(0, avail));
     const btn = document.querySelector('[data-action="start-configured-test"] span');
     if (btn) {
-      const examId = state.selectedExamId || DEFAULT_EXAM_ID;
-      const metrics = getComputedMetrics(examId);
-      const avail =
-        state.config.selectedPool === PoolType.ALL
-          ? metrics.eligibleCount
-          : state.config.selectedPool === PoolType.FAILED_ONLY
-            ? metrics.failedCount
-            : metrics.unansweredCount;
-      const req = Math.max(1, parseInt(digits, 10) || 1);
-      const eff = Math.min(req, Math.max(0, avail));
       btn.textContent = eff > 0 ? `Iniciar (${eff} preguntas)` : 'Sin preguntas disponibles';
+    }
+    const helper = document.getElementById('cfg-random-helper');
+    if (helper) {
+      const winSize = eff > 0 ? Math.min(eff * 2, avail) : 0;
+      helper.textContent = state.config.recentFirst
+        ? state.config.randomizeSelection
+          ? eff > 0
+            ? `Mezcla las ${winSize} más recientes (ventana 2×) y saca ${eff} al azar.`
+            : 'Mezcla el doble de las preguntas pedidas más recientes (ventana 2×).'
+          : eff > 0
+            ? `Saca exactamente las ${eff} más recientes en orden de mayor a menor nº.`
+            : 'Saca exactamente las X preguntas más recientes en orden descendente.'
+        : state.config.randomizeSelection
+          ? eff > 0
+            ? `Selecciona ${eff} preguntas al azar.`
+            : 'Selecciona las preguntas al azar.'
+          : eff > 0
+            ? `Saca las primeras ${eff} en orden numérico ascendente.`
+            : 'Saca las primeras X en orden numérico ascendente.';
     }
   } else if (target?.id === 'pr-token-input' && state.modalPayload) {
     state.modalPayload.githubToken = target.value;

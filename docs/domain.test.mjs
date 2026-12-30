@@ -7,6 +7,8 @@ import {
   computeManualOverrideRecord,
   decodeHtmlEntities,
   deduplicateExamList,
+  extractAvailableTopics,
+  filterQuestionsByTopics,
   findMatchingBundledExam,
   isInFailedPool,
   isSelectionCorrect,
@@ -20,6 +22,8 @@ import {
   progressStorageKey,
   QuestionOutcomeStatus,
   sanitizeExamId,
+  SelectionType,
+  selectQuestionsForSession,
 } from './domain.js';
 import {
   buildExamBranchName,
@@ -357,4 +361,84 @@ test('bundled catalog title is Associate Cloud Engineer and custom exams dedupli
   assert.equal(migrated.reportsById.r1.examId, 'pca');
 });
 
+test('recent-first ordering (2x random window & exact desc) and multi-topic filtering work together', () => {
+  const pool = [];
+  for (let i = 1; i <= 100; i++) {
+    const topic = i % 2 === 0 ? '2' : i % 3 === 0 ? '10' : '1';
+    pool.push({ number: i, topic });
+  }
 
+  // Topics sorted numerically: 1, 2, 10
+  assert.deepEqual(extractAvailableTopics(pool), ['1', '2', '10']);
+  assert.equal(extractAvailableTopics([{ number: 1, topic: '1' }, { number: 2, topic: '1' }]).length, 1);
+
+  // Rule 2: ALL_QUESTIONS + recentFirst = true (no shuffle) -> exact reverse order 100..1
+  const allDesc = selectQuestionsForSession({
+    candidatePool: pool,
+    selectionType: SelectionType.ALL_QUESTIONS,
+    recentFirst: true,
+    shuffleAllQuestions: false,
+  });
+  assert.equal(allDesc.length, 100);
+  assert.equal(allDesc[0].number, 100);
+  assert.equal(allDesc[99].number, 1);
+
+  // Rule 3: RANDOM + recentFirst = true + requestedCount=25 -> shuffles strictly the top 50 (51..100)
+  let capturedWindow25 = [];
+  const picked25 = selectQuestionsForSession({
+    candidatePool: pool,
+    selectionType: SelectionType.RANDOM,
+    requestedCount: 25,
+    recentFirst: true,
+    randomizeSelection: true,
+    shuffleFn: (arr) => {
+      capturedWindow25 = arr.map((q) => q.number);
+      return [...arr].reverse();
+    },
+  });
+  assert.equal(capturedWindow25.length, 50);
+  assert.equal(Math.min(...capturedWindow25), 51);
+  assert.equal(Math.max(...capturedWindow25), 100);
+  assert.equal(picked25.length, 25);
+  assert.ok(picked25.every((q) => q.number >= 51));
+
+  // Rule 3: RANDOM + recentFirst = true + requestedCount=10 -> strictly top 20 (81..100)
+  let capturedWindow10 = [];
+  const picked10 = selectQuestionsForSession({
+    candidatePool: pool,
+    selectionType: SelectionType.RANDOM,
+    requestedCount: 10,
+    recentFirst: true,
+    randomizeSelection: true,
+    shuffleFn: (arr) => {
+      capturedWindow10 = arr.map((q) => q.number);
+      return [...arr];
+    },
+  });
+  assert.equal(capturedWindow10.length, 20);
+  assert.equal(Math.min(...capturedWindow10), 81);
+  assert.equal(Math.max(...capturedWindow10), 100);
+  assert.equal(picked10.length, 10);
+
+  // Rule 4: Non-random + recentFirst = true + requestedCount=5 -> exact top 5 descending
+  const exact5 = selectQuestionsForSession({
+    candidatePool: pool,
+    selectionType: SelectionType.RANDOM,
+    requestedCount: 5,
+    recentFirst: true,
+    randomizeSelection: false,
+  });
+  assert.deepEqual(exact5.map((q) => q.number), [100, 99, 98, 97, 96]);
+
+  // Combined: filter topics ['2', '10'] + recentFirst = true + exact top 4
+  const topicFiltered = filterQuestionsByTopics(pool, ['2', '10']);
+  const topicRecent4 = selectQuestionsForSession({
+    candidatePool: topicFiltered,
+    selectionType: SelectionType.RANDOM,
+    requestedCount: 4,
+    recentFirst: true,
+    randomizeSelection: false,
+  });
+  // Numbers <= 100 divisible by 2 or 3: 100(2), 99(10), 98(2), 96(2)
+  assert.deepEqual(topicRecent4.map((q) => q.number), [100, 99, 98, 96]);
+});

@@ -226,22 +226,26 @@ fun AceExamApp() {
             val bank = homeUiState.bankSummary
 
             TestConfigScreen(
-                eligibleTotalCount = bank?.eligibleQuestions?.size ?: 0,
-                failedPoolCount = homeUiState.failedPoolCount,
-                unansweredCount = homeUiState.unansweredCount,
+                examId = homeUiState.activeExam?.id ?: bank?.examId ?: "ace",
+                eligibleQuestions = bank?.eligibleQuestions.orEmpty(),
+                failedQuestionNumbers = homeUiState.failedQuestionNumbers,
+                unansweredQuestionNumbers = homeUiState.unansweredQuestionNumbers,
                 excludedCount = bank?.excludedQuestions?.size ?: 0,
                 hasSpanishTranslation = bank?.hasSpanishTranslation ?: true,
                 initialPool = initialPool,
                 initialSelectionRandom = initialRandom,
                 configError = configError,
                 onBack = { navController.popBackStack() },
-                onStartTest = { mode, poolType, selectionType, randomCount, shuffleAll ->
+                onStartTest = { mode, poolType, selectionType, randomCount, shuffleAll, recentFirst, randomizeSelection, selectedTopics ->
                     homeViewModel.startNewTest(
                         mode = mode,
                         poolType = poolType,
                         selectionType = selectionType,
                         randomCount = randomCount,
                         shuffleAllQuestions = shuffleAll,
+                        recentFirst = recentFirst,
+                        randomizeSelection = randomizeSelection,
+                        selectedTopics = selectedTopics,
                     ) { sessionId ->
                         navController.navigate("$ROUTE_TEST/$sessionId") {
                             popUpTo(ROUTE_HOME)

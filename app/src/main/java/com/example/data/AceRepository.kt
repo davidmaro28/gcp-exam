@@ -662,6 +662,9 @@ class AceRepository(
         selectionType: SelectionType,
         randomCount: Int,
         shuffleAllQuestions: Boolean,
+        recentFirst: Boolean = false,
+        randomizeSelection: Boolean = true,
+        selectedTopics: Set<String> = emptySet(),
     ): Result<String> {
         val userId = _activeUserId.value
         val examId = _selectedExamId.value ?: DEFAULT_EXAM_ID
@@ -672,7 +675,7 @@ class AceRepository(
             return Result.failure(IllegalStateException("Sincronizando el examen seleccionado, intenta de nuevo."))
         }
         val progress = progressByQuestion.value
-        val candidatePool = when (poolType) {
+        val poolQuestions = when (poolType) {
             PoolType.ALL -> bank.eligibleQuestions
             PoolType.FAILED_ONLY -> bank.eligibleQuestions.filter { q ->
                 QuestionEvaluation.isInFailedPool(progress[q.number])
@@ -681,27 +684,34 @@ class AceRepository(
                 QuestionEvaluation.isUnanswered(progress[q.number])
             }
         }
+        val availableTopics = QuestionEvaluation.extractAvailableTopics(bank.eligibleQuestions)
+        val effectiveTopics = if (availableTopics.size > 1) {
+            selectedTopics.filter { it in availableTopics }.toSet()
+        } else {
+            emptySet()
+        }
+        val candidatePool = QuestionEvaluation.filterQuestionsByTopics(poolQuestions, effectiveTopics)
         if (candidatePool.isEmpty()) {
             return Result.failure(
                 IllegalStateException(
-                    when (poolType) {
-                        PoolType.FAILED_ONLY -> "No hay preguntas falladas en tu historial todavía."
-                        PoolType.UNANSWERED_ONLY -> "Ya has contestado todas las preguntas del banco (OK o KO)."
-                        PoolType.ALL -> "No hay preguntas disponibles."
+                    when {
+                        effectiveTopics.isNotEmpty() -> "No hay preguntas disponibles para los topics y el filtro seleccionados."
+                        poolType == PoolType.FAILED_ONLY -> "No hay preguntas falladas en tu historial todavía."
+                        poolType == PoolType.UNANSWERED_ONLY -> "Ya has contestado todas las preguntas del banco (OK o KO)."
+                        else -> "No hay preguntas disponibles."
                     }
                 )
             )
         }
 
-        val selectedQuestions: List<QuestionItem> = when (selectionType) {
-            SelectionType.RANDOM -> {
-                val capped = randomCount.coerceIn(1, candidatePool.size)
-                candidatePool.shuffled().take(capped)
-            }
-            SelectionType.ALL_QUESTIONS -> {
-                if (shuffleAllQuestions) candidatePool.shuffled() else candidatePool
-            }
-        }
+        val selectedQuestions = QuestionEvaluation.selectQuestionsForSession(
+            candidatePool = candidatePool,
+            selectionType = selectionType,
+            requestedCount = randomCount,
+            shuffleAllQuestions = shuffleAllQuestions,
+            recentFirst = recentFirst,
+            randomizeSelection = randomizeSelection,
+        )
 
         val now = System.currentTimeMillis()
         val rand = UUID.randomUUID().toString().replace("-", "").take(16)

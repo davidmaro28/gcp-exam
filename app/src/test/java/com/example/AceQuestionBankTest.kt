@@ -736,4 +736,108 @@ class AceQuestionBankTest {
         supportDb.close()
         dbFile.delete()
     }
+
+    @Test
+    fun `recent-first ordering 2x random window exact descending and topic filtering work together`() {
+        val pool = (1..100).map { num ->
+            val topic = when {
+                num % 2 == 0 -> "2"
+                num % 3 == 0 -> "10"
+                else -> "1"
+            }
+            com.example.model.QuestionItem(
+                number = num,
+                topic = topic,
+                sourceUrl = "",
+                textEn = "Q$num",
+                textEs = "Q$num",
+                choices = emptyList(),
+                communityVotes = emptyList(),
+                totalCommunityVotes = 1,
+                acceptedAnswers = listOf("A"),
+                primaryWinnerAnswer = "A",
+                commentsCount = 0,
+                requiredSelectionCount = 1,
+                hasExternalDiagramPlaceholder = false,
+                hasMultiPromptSingleVoteNote = false,
+            )
+        }
+
+        assertEquals(listOf("1", "2", "10"), QuestionEvaluation.extractAvailableTopics(pool))
+        assertEquals(1, QuestionEvaluation.extractAvailableTopics(pool.take(1)).size)
+
+        // Rule 2: ALL_QUESTIONS + recentFirst=true (no shuffle) -> 100 down to 1
+        val allDesc = QuestionEvaluation.selectQuestionsForSession(
+            candidatePool = pool,
+            selectionType = com.example.model.SelectionType.ALL_QUESTIONS,
+            requestedCount = 100,
+            shuffleAllQuestions = false,
+            recentFirst = true,
+        )
+        assertEquals(100, allDesc.size)
+        assertEquals(100, allDesc.first().number)
+        assertEquals(1, allDesc.last().number)
+
+        // Rule 3: RANDOM + recentFirst=true + count=25 -> strictly shuffles top 50 (51..100)
+        var capturedWindow25 = emptyList<Int>()
+        val picked25 = QuestionEvaluation.selectQuestionsForSession(
+            candidatePool = pool,
+            selectionType = com.example.model.SelectionType.RANDOM,
+            requestedCount = 25,
+            shuffleAllQuestions = false,
+            recentFirst = true,
+            randomizeSelection = true,
+            shuffler = { list ->
+                capturedWindow25 = list.map { it.number }
+                list.reversed()
+            },
+        )
+        assertEquals(50, capturedWindow25.size)
+        assertEquals(51, capturedWindow25.min())
+        assertEquals(100, capturedWindow25.max())
+        assertEquals(25, picked25.size)
+        assertTrue(picked25.all { it.number >= 51 })
+
+        // Rule 3: RANDOM + recentFirst=true + count=10 -> strictly top 20 (81..100)
+        var capturedWindow10 = emptyList<Int>()
+        val picked10 = QuestionEvaluation.selectQuestionsForSession(
+            candidatePool = pool,
+            selectionType = com.example.model.SelectionType.RANDOM,
+            requestedCount = 10,
+            shuffleAllQuestions = false,
+            recentFirst = true,
+            randomizeSelection = true,
+            shuffler = { list ->
+                capturedWindow10 = list.map { it.number }
+                list
+            },
+        )
+        assertEquals(20, capturedWindow10.size)
+        assertEquals(81, capturedWindow10.min())
+        assertEquals(100, capturedWindow10.max())
+        assertEquals(10, picked10.size)
+
+        // Rule 4: Non-random + recentFirst=true + count=5 -> exact top 5 descending
+        val exact5 = QuestionEvaluation.selectQuestionsForSession(
+            candidatePool = pool,
+            selectionType = com.example.model.SelectionType.RANDOM,
+            requestedCount = 5,
+            shuffleAllQuestions = false,
+            recentFirst = true,
+            randomizeSelection = false,
+        )
+        assertEquals(listOf(100, 99, 98, 97, 96), exact5.map { it.number })
+
+        // Combined: topics ["2", "10"] + recentFirst=true + exact top 4
+        val topicFiltered = QuestionEvaluation.filterQuestionsByTopics(pool, setOf("2", "10"))
+        val topicRecent4 = QuestionEvaluation.selectQuestionsForSession(
+            candidatePool = topicFiltered,
+            selectionType = com.example.model.SelectionType.RANDOM,
+            requestedCount = 4,
+            shuffleAllQuestions = false,
+            recentFirst = true,
+            randomizeSelection = false,
+        )
+        assertEquals(listOf(100, 99, 98, 96), topicRecent4.map { it.number })
+    }
 }

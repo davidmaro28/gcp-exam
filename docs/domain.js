@@ -447,6 +447,70 @@ export function effectiveStatus(progress) {
   return parseStatus(progress.currentStatus);
 }
 
+export function normalizeTopicId(raw) {
+  const clean = String(raw ?? '').trim();
+  return clean || '1';
+}
+
+export function extractAvailableTopics(questions = []) {
+  const set = new Set();
+  for (const q of questions || []) {
+    set.add(normalizeTopicId(q?.topic));
+  }
+  return Array.from(set).sort((a, b) => {
+    const na = /^\d+$/.test(a) ? parseInt(a, 10) : NaN;
+    const nb = /^\d+$/.test(b) ? parseInt(b, 10) : NaN;
+    if (Number.isFinite(na) && Number.isFinite(nb)) return na - nb;
+    if (Number.isFinite(na)) return -1;
+    if (Number.isFinite(nb)) return 1;
+    return a.localeCompare(b);
+  });
+}
+
+export function filterQuestionsByTopics(questions = [], selectedTopics = []) {
+  const topicSet = new Set(Array.from(selectedTopics || []).map(normalizeTopicId));
+  if (topicSet.size === 0) return Array.isArray(questions) ? [...questions] : [];
+  return (questions || []).filter((q) => topicSet.has(normalizeTopicId(q?.topic)));
+}
+
+export function defaultShuffleArray(arr) {
+  const copy = [...arr];
+  for (let i = copy.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [copy[i], copy[j]] = [copy[j], copy[i]];
+  }
+  return copy;
+}
+
+export function selectQuestionsForSession({
+  candidatePool = [],
+  selectionType = SelectionType.RANDOM,
+  requestedCount = 25,
+  shuffleAllQuestions = false,
+  recentFirst = false,
+  randomizeSelection = true,
+  shuffleFn = defaultShuffleArray,
+} = {}) {
+  if (!Array.isArray(candidatePool) || candidatePool.length === 0) return [];
+  const orderedPool = [...candidatePool].sort((a, b) =>
+    recentFirst ? Number(b.number) - Number(a.number) : Number(a.number) - Number(b.number)
+  );
+
+  if (selectionType === SelectionType.ALL_QUESTIONS) {
+    return shuffleAllQuestions ? shuffleFn(orderedPool) : orderedPool;
+  }
+
+  const capped = Math.max(1, Math.min(Math.trunc(Number(requestedCount) || 1), orderedPool.length));
+  if (recentFirst) {
+    if (randomizeSelection) {
+      const windowSize = Math.min(capped * 2, orderedPool.length);
+      return shuffleFn(orderedPool.slice(0, windowSize)).slice(0, capped);
+    }
+    return orderedPool.slice(0, capped);
+  }
+  return randomizeSelection ? shuffleFn(orderedPool).slice(0, capped) : orderedPool.slice(0, capped);
+}
+
 export function computeAutomaticOutcomeRecord(questionNumber, existing, isCorrect, now, examId = 'ace') {
   const prevOverride = parseManualOverride(existing?.manualOverride);
   let nextOverride = prevOverride;

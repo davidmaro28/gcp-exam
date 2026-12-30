@@ -454,9 +454,11 @@ data class HomeUiState(
     val bankSummary: QuestionBankSummary? = null,
     val activeSession: DecodedTestSession? = null,
     val failedPoolCount: Int = 0,
+    val failedQuestionNumbers: Set<Int> = emptySet(),
     val masteredCount: Int = 0,
     val attemptedCount: Int = 0,
     val unansweredCount: Int = 0,
+    val unansweredQuestionNumbers: Set<Int> = emptySet(),
     val openTranslationReportsCount: Int = 0,
     val loadedCommentsQuestionCount: Int = 0,
     val hasImportedCommentsOverride: Boolean = false,
@@ -516,12 +518,18 @@ class HomeViewModel(
         val bank = bankSnap.bank
         val progress = progSnap.progress
         val eligible = bank?.eligibleQuestions.orEmpty()
-        val failedCount = eligible.count { QuestionEvaluation.isInFailedPool(progress[it.number]) }
+        val failedNumbers = eligible
+            .filter { QuestionEvaluation.isInFailedPool(progress[it.number]) }
+            .map { it.number }
+            .toSet()
         val masteredCount = eligible.count {
             QuestionEvaluation.effectiveStatus(progress[it.number]) == QuestionOutcomeStatus.CORRECT
         }
-        val unansweredCount = eligible.count { QuestionEvaluation.isUnanswered(progress[it.number]) }
-        val attemptedCount = eligible.size - unansweredCount
+        val unansweredNumbers = eligible
+            .filter { QuestionEvaluation.isUnanswered(progress[it.number]) }
+            .map { it.number }
+            .toSet()
+        val attemptedCount = eligible.size - unansweredNumbers.size
         val openReports = progSnap.reports.count { it.status != "REVIEWED" }
 
         HomeUiState(
@@ -530,10 +538,12 @@ class HomeViewModel(
             activeExam = bankSnap.activeExam,
             bankSummary = bank,
             activeSession = progSnap.activeSession,
-            failedPoolCount = failedCount,
+            failedPoolCount = failedNumbers.size,
+            failedQuestionNumbers = failedNumbers,
             masteredCount = masteredCount,
             attemptedCount = attemptedCount,
-            unansweredCount = unansweredCount,
+            unansweredCount = unansweredNumbers.size,
+            unansweredQuestionNumbers = unansweredNumbers,
             openTranslationReportsCount = openReports,
             loadedCommentsQuestionCount = bankSnap.commentsQuestionCount,
             hasImportedCommentsOverride = bankSnap.hasImportedCommentsOverride,
@@ -556,6 +566,9 @@ class HomeViewModel(
         selectionType: SelectionType,
         randomCount: Int,
         shuffleAllQuestions: Boolean,
+        recentFirst: Boolean = false,
+        randomizeSelection: Boolean = true,
+        selectedTopics: Set<String> = emptySet(),
         onCreated: (String) -> Unit,
     ) {
         viewModelScope.launch {
@@ -566,6 +579,9 @@ class HomeViewModel(
                 selectionType = selectionType,
                 randomCount = randomCount,
                 shuffleAllQuestions = shuffleAllQuestions,
+                recentFirst = recentFirst,
+                randomizeSelection = randomizeSelection,
+                selectedTopics = selectedTopics,
             )
             result.onSuccess { sessionId ->
                 onCreated(sessionId)

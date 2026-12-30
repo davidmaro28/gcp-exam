@@ -278,6 +278,37 @@ fun HomeScreen(
                             }
                         }
 
+                        // ACE-only order clarification note
+                        if (uiState.activeExam?.id.equals("ace", ignoreCase = true)) {
+                            item {
+                                Surface(
+                                    shape = MaterialTheme.shapes.medium,
+                                    color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.55f),
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.35f)),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("ace_order_notice_home"),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(12.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        verticalAlignment = Alignment.Top,
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Outlined.Info,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.tertiary,
+                                        )
+                                        Text(
+                                            text = "Nota sobre ACE: este examen aún no se ha actualizado con el orden correcto de las preguntas.",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
                         // 2. Bank Overview & Progress Telemetry
                         if (bank != null) {
                             item {

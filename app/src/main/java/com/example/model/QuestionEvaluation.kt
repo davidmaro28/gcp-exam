@@ -279,4 +279,61 @@ object QuestionEvaluation {
 
     fun parseStatus(raw: String?): QuestionOutcomeStatus =
         QuestionOutcomeStatus.entries.firstOrNull { it.name == raw } ?: QuestionOutcomeStatus.UNSEEN
+
+    fun normalizeTopicId(raw: String?): String =
+        raw?.trim().orEmpty().ifBlank { "1" }
+
+    fun extractAvailableTopics(questions: List<QuestionItem>): List<String> =
+        questions.map { normalizeTopicId(it.topic) }
+            .distinct()
+            .sortedWith(
+                compareBy<String>(
+                    { it.toIntOrNull() ?: Int.MAX_VALUE },
+                    { it },
+                )
+            )
+
+    fun filterQuestionsByTopics(
+        questions: List<QuestionItem>,
+        selectedTopics: Set<String>,
+    ): List<QuestionItem> {
+        if (selectedTopics.isEmpty()) return questions
+        val normalized = selectedTopics.map(::normalizeTopicId).toSet()
+        return questions.filter { normalizeTopicId(it.topic) in normalized }
+    }
+
+    fun selectQuestionsForSession(
+        candidatePool: List<QuestionItem>,
+        selectionType: SelectionType,
+        requestedCount: Int,
+        shuffleAllQuestions: Boolean,
+        recentFirst: Boolean = false,
+        randomizeSelection: Boolean = true,
+        shuffler: (List<QuestionItem>) -> List<QuestionItem> = { it.shuffled() },
+    ): List<QuestionItem> {
+        if (candidatePool.isEmpty()) return emptyList()
+        val orderedPool = if (recentFirst) {
+            candidatePool.sortedByDescending { it.number }
+        } else {
+            candidatePool.sortedBy { it.number }
+        }
+        return when (selectionType) {
+            SelectionType.ALL_QUESTIONS -> {
+                if (shuffleAllQuestions) shuffler(orderedPool) else orderedPool
+            }
+            SelectionType.RANDOM -> {
+                val capped = requestedCount.coerceIn(1, orderedPool.size)
+                if (recentFirst) {
+                    if (randomizeSelection) {
+                        val windowSize = (capped * 2).coerceAtMost(orderedPool.size)
+                        shuffler(orderedPool.take(windowSize)).take(capped)
+                    } else {
+                        orderedPool.take(capped)
+                    }
+                } else {
+                    if (randomizeSelection) shuffler(orderedPool).take(capped) else orderedPool.take(capped)
+                }
+            }
+        }
+    }
 }

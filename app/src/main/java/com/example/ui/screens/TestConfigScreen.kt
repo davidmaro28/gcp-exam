@@ -58,15 +58,18 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.model.PoolType
+import com.example.model.QuestionEvaluation
+import com.example.model.QuestionItem
 import com.example.model.SelectionType
 import com.example.model.TestMode
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun TestConfigScreen(
-    eligibleTotalCount: Int,
-    failedPoolCount: Int,
-    unansweredCount: Int,
+    examId: String,
+    eligibleQuestions: List<QuestionItem>,
+    failedQuestionNumbers: Set<Int>,
+    unansweredQuestionNumbers: Set<Int>,
     excludedCount: Int,
     hasSpanishTranslation: Boolean,
     initialPool: PoolType,
@@ -79,8 +82,16 @@ fun TestConfigScreen(
         selectionType: SelectionType,
         randomCount: Int,
         shuffleAll: Boolean,
+        recentFirst: Boolean,
+        randomizeSelection: Boolean,
+        selectedTopics: Set<String>,
     ) -> Unit,
 ) {
+    val isAceExam = examId.equals("ace", ignoreCase = true)
+    val eligibleTotalCount = eligibleQuestions.size
+    val failedPoolCount = failedQuestionNumbers.size
+    val unansweredCount = unansweredQuestionNumbers.size
+
     var selectedPool by remember(initialPool) { mutableStateOf(initialPool) }
     var previousPoolBeforeUnanswered by remember(initialPool) {
         mutableStateOf(
@@ -95,19 +106,46 @@ fun TestConfigScreen(
     var useCustomCount by remember { mutableStateOf(false) }
     var customCountText by remember { mutableStateOf("15") }
     var shuffleAllQuestions by remember { mutableStateOf(false) }
+    var recentFirst by remember { mutableStateOf(false) }
+    var randomizeSelection by remember { mutableStateOf(true) }
+    var selectedTopics by remember(examId) { mutableStateOf(emptySet<String>()) }
+
+    val availableTopics = remember(eligibleQuestions) {
+        QuestionEvaluation.extractAvailableTopics(eligibleQuestions)
+    }
+    val canFilterTopics = availableTopics.size > 1
+    val activeSelectedTopics = remember(canFilterTopics, availableTopics, selectedTopics) {
+        if (canFilterTopics) selectedTopics.filter { it in availableTopics }.toSet() else emptySet()
+    }
+    val poolQuestions = remember(eligibleQuestions, selectedPool, failedQuestionNumbers, unansweredQuestionNumbers) {
+        when (selectedPool) {
+            PoolType.ALL -> eligibleQuestions
+            PoolType.FAILED_ONLY -> eligibleQuestions.filter { it.number in failedQuestionNumbers }
+            PoolType.UNANSWERED_ONLY -> eligibleQuestions.filter { it.number in unansweredQuestionNumbers }
+        }
+    }
+    val topicCounts = remember(availableTopics, poolQuestions) {
+        val map = LinkedHashMap<String, Int>(availableTopics.size)
+        for (t in availableTopics) map[t] = 0
+        for (q in poolQuestions) {
+            val t = QuestionEvaluation.normalizeTopicId(q.topic)
+            map[t] = (map[t] ?: 0) + 1
+        }
+        map
+    }
+    val candidatePool = remember(poolQuestions, activeSelectedTopics, canFilterTopics) {
+        if (canFilterTopics) QuestionEvaluation.filterQuestionsByTopics(poolQuestions, activeSelectedTopics) else poolQuestions
+    }
 
     val onlyUnansweredChecked = selectedPool == PoolType.UNANSWERED_ONLY
-    val availablePoolCount = when (selectedPool) {
-        PoolType.ALL -> eligibleTotalCount
-        PoolType.FAILED_ONLY -> failedPoolCount
-        PoolType.UNANSWERED_ONLY -> unansweredCount
-    }
+    val availablePoolCount = candidatePool.size
     val parsedCustom = customCountText.toIntOrNull()?.coerceAtLeast(1) ?: 1
     val requestedRandomCount = if (useCustomCount) parsedCustom else presetCount
     val effectiveCount = when (selectedStrategy) {
         SelectionType.RANDOM -> requestedRandomCount.coerceAtMost(availablePoolCount.coerceAtLeast(0))
         SelectionType.ALL_QUESTIONS -> availablePoolCount
     }
+    val recentWindowSize = if (effectiveCount > 0) (effectiveCount * 2).coerceAtMost(availablePoolCount) else 0
 
     Scaffold(
         contentWindowInsets = WindowInsets.safeDrawing,
@@ -148,6 +186,9 @@ fun TestConfigScreen(
                                 selectedStrategy,
                                 requestedRandomCount,
                                 shuffleAllQuestions,
+                                recentFirst,
+                                randomizeSelection,
+                                activeSelectedTopics,
                             )
                         },
                         enabled = availablePoolCount > 0 && effectiveCount > 0,
@@ -299,9 +340,120 @@ fun TestConfigScreen(
                     }
                 }
 
+                // 1b. Topic Filter (only when the exam has more than 1 topic)
+                if (canFilterTopics) {
+                    item {
+                        ConfigSectionCard(title = "Topics") {
+                            Text(
+                                text = if (activeSelectedTopics.isEmpty()) {
+                                    "Todos los topics seleccionados. Puedes elegir uno o varios y combinarlo con las preguntas más recientes."
+                                } else {
+                                    "${activeSelectedTopics.size} topic(s) seleccionado(s). Puedes combinarlo con las preguntas más recientes."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                FilterChip(
+                                    selected = activeSelectedTopics.isEmpty(),
+                                    onClick = { selectedTopics = emptySet() },
+                                    label = { Text("Todos (${poolQuestions.size})") },
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("topic_chip_all"),
+                                )
+                                availableTopics.forEach { topic ->
+                                    val isSelected = topic in activeSelectedTopics
+                                    val count = topicCounts[topic] ?: 0
+                                    FilterChip(
+                                        selected = isSelected,
+                                        onClick = {
+                                            selectedTopics = if (isSelected) {
+                                                selectedTopics - topic
+                                            } else {
+                                                selectedTopics + topic
+                                            }
+                                        },
+                                        label = { Text("Topic $topic ($count)") },
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .testTag("topic_chip_$topic"),
+                                    )
+                                }
+                            }
+                            if (availablePoolCount == 0 && activeSelectedTopics.isNotEmpty()) {
+                                Text(
+                                    text = "No hay preguntas que coincidan con los topics y el origen seleccionados.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error,
+                                )
+                            }
+                        }
+                    }
+                }
+
                 // 2. Selection Strategy & Count
                 item {
                     ConfigSectionCard(title = "2. Selección y cantidad") {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Priorizar preguntas más recientes",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                )
+                                Text(
+                                    text = "Ordena de forma inversa: a menor nº de pregunta, más antigua es.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Spacer(Modifier.width(12.dp))
+                            Switch(
+                                checked = recentFirst,
+                                onCheckedChange = { recentFirst = it },
+                                modifier = Modifier.testTag("recent_first_switch"),
+                            )
+                        }
+
+                        if (isAceExam) {
+                            Surface(
+                                shape = MaterialTheme.shapes.small,
+                                color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.55f),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.35f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("ace_order_notice_config"),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(10.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.Top,
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Info,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.tertiary,
+                                    )
+                                    Text(
+                                        text = "Nota: el examen de ACE aún no se ha actualizado dejando el orden correcto de las preguntas.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                    )
+                                }
+                            }
+                        }
+
+                        HorizontalDivider(
+                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
+                        )
+
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -309,7 +461,7 @@ fun TestConfigScreen(
                             FilterChip(
                                 selected = selectedStrategy == SelectionType.RANDOM,
                                 onClick = { selectedStrategy = SelectionType.RANDOM },
-                                label = { Text("Selección aleatoria") },
+                                label = { Text("Por cantidad") },
                                 modifier = Modifier
                                     .heightIn(min = 48.dp)
                                     .testTag("strategy_random_chip"),
@@ -381,6 +533,49 @@ fun TestConfigScreen(
                                 )
                             }
 
+                            val randomHelperText = when {
+                                recentFirst && randomizeSelection && effectiveCount > 0 ->
+                                    "Mezcla las $recentWindowSize más recientes (ventana 2×) y saca $effectiveCount al azar."
+                                recentFirst && randomizeSelection ->
+                                    "Mezcla el doble de las preguntas pedidas más recientes (ventana 2×)."
+                                recentFirst && effectiveCount > 0 ->
+                                    "Saca exactamente las $effectiveCount más recientes en orden de mayor a menor nº."
+                                recentFirst ->
+                                    "Saca exactamente las X preguntas más recientes en orden descendente."
+                                randomizeSelection && effectiveCount > 0 ->
+                                    "Selecciona $effectiveCount preguntas al azar."
+                                randomizeSelection ->
+                                    "Selecciona las preguntas al azar."
+                                effectiveCount > 0 ->
+                                    "Saca las primeras $effectiveCount en orden numérico ascendente."
+                                else ->
+                                    "Saca las primeras X en orden numérico ascendente."
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = if (recentFirst) "Orden aleatorio (ventana 2×)" else "Orden aleatorio",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                    )
+                                    Text(
+                                        text = randomHelperText,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                Spacer(Modifier.width(12.dp))
+                                Switch(
+                                    checked = randomizeSelection,
+                                    onCheckedChange = { randomizeSelection = it },
+                                    modifier = Modifier.testTag("randomize_selection_switch"),
+                                )
+                            }
+
                             if (availablePoolCount in 1 until requestedRandomCount) {
                                 Text(
                                     text = "Solo hay $availablePoolCount preguntas en este origen; se incluirán todas ellas.",
@@ -400,7 +595,11 @@ fun TestConfigScreen(
                                         style = MaterialTheme.typography.bodyMedium,
                                     )
                                     Text(
-                                        text = "Desactivado mantiene el orden numérico del examen.",
+                                        text = when {
+                                            shuffleAllQuestions -> "Baraja todas las preguntas seleccionadas."
+                                            recentFirst -> "Desactivado ordena de más reciente a más antigua (mayor a menor nº)."
+                                            else -> "Desactivado mantiene el orden numérico del examen."
+                                        },
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
