@@ -43,6 +43,7 @@ import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.Flag
 import androidx.compose.material.icons.outlined.ImageNotSupported
+import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Verified
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -92,6 +93,7 @@ import com.example.ui.components.ManualOverrideButtonsRow
 import com.example.ui.components.ReportTranslationDialog
 import com.example.ui.theme.MonoBadgeTextStyle
 import com.example.ui.theme.MonoStatTextStyle
+import com.example.ui.theme.extendedColors
 import com.example.ui.viewmodel.TestSessionUiState
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -106,6 +108,8 @@ fun ActiveTestScreen(
     onGoToIndex: (Int) -> Unit,
     onPrevQuestion: () -> Unit,
     onNextQuestion: () -> Unit,
+    onDeferQuestion: () -> Unit,
+    onUnmarkDeferred: (Int) -> Unit,
     onCheckPracticeAnswer: (Int) -> Unit,
     onFinishTest: () -> Unit,
     onMarkFailed: (Int) -> Unit,
@@ -167,10 +171,15 @@ fun ActiveTestScreen(
             val selectedSet = QuestionEvaluation.selectionToSet(selectedNormalized)
             val isPracticeRevealed =
                 session.mode == TestMode.PRACTICE && question.number in session.revealedNumbers
+            val isCurrentDeferred = !isPracticeRevealed && question.number in session.deferredNumbers
             val isLastQuestion = currentIndex == total - 1
             val currentProgress = uiState.progressByQuestion[question.number]
             val currentOverride = QuestionEvaluation.parseManualOverride(currentProgress?.manualOverride)
             val canCheckPractice = selectedSet.size >= question.requiredSelectionCount
+            val isPremarkedMode = (session.mode == TestMode.PRACTICE && !isPracticeRevealed) ||
+                isCurrentDeferred ||
+                (selectedSet.isNotEmpty() && selectedSet.size < question.requiredSelectionCount)
+            val extColors = MaterialTheme.extendedColors
 
             Scaffold(
                 contentWindowInsets = WindowInsets.safeDrawing,
@@ -196,7 +205,12 @@ fun ActiveTestScreen(
                                         style = MonoStatTextStyle,
                                     )
                                     Text(
-                                        text = "Pregunta #${question.number} · ${session.mode.labelEs}",
+                                        text = buildString {
+                                            append("Pregunta #${question.number} · ${session.mode.labelEs}")
+                                            if (uiState.deferredCount > 0) {
+                                                append(" · ${uiState.deferredCount} más tarde")
+                                            }
+                                        },
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
@@ -244,92 +258,187 @@ fun ActiveTestScreen(
                         tonalElevation = 3.dp,
                         shadowElevation = 6.dp,
                     ) {
-                        Row(
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .navigationBarsPadding()
-                                .padding(horizontal = 16.dp, vertical = 12.dp),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
+                                .padding(horizontal = 16.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            OutlinedButton(
-                                onClick = onPrevQuestion,
-                                enabled = currentIndex > 0,
-                                modifier = Modifier
-                                    .heightIn(min = 48.dp)
-                                    .testTag("prev_question_button"),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.AutoMirrored.Outlined.ArrowBack,
-                                    contentDescription = stringResource(R.string.prev_question),
-                                    modifier = Modifier.size(18.dp),
-                                )
-                            }
+                            if (!isPracticeRevealed) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    OutlinedButton(
+                                        onClick = onDeferQuestion,
+                                        colors = ButtonDefaults.outlinedButtonColors(
+                                            containerColor = if (isCurrentDeferred) {
+                                                extColors.deferredContainer
+                                            } else {
+                                                extColors.deferredContainer.copy(alpha = 0.45f)
+                                            },
+                                            contentColor = extColors.deferredOnContainer,
+                                        ),
+                                        border = BorderStroke(
+                                            width = if (isCurrentDeferred) 1.5.dp else 1.dp,
+                                            color = extColors.deferredBorder,
+                                        ),
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = 48.dp)
+                                            .testTag("defer_question_button"),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Outlined.Schedule,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(
+                                            text = if (isCurrentDeferred && isLastQuestion) {
+                                                "Guardada para más tarde"
+                                            } else {
+                                                stringResource(R.string.answer_later)
+                                            },
+                                            maxLines = 1,
+                                        )
+                                    }
 
-                            if (session.mode == TestMode.PRACTICE && !isPracticeRevealed) {
-                                Button(
-                                    onClick = { onCheckPracticeAnswer(question.number) },
-                                    enabled = canCheckPractice,
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .heightIn(min = 48.dp)
-                                        .testTag("check_answer_button"),
-                                ) {
-                                    Text(stringResource(R.string.check_answer))
-                                }
-                            } else if (!isLastQuestion) {
-                                Button(
-                                    onClick = onNextQuestion,
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .heightIn(min = 48.dp)
-                                        .testTag("next_question_button"),
-                                ) {
-                                    Text(stringResource(R.string.next_question))
-                                    Spacer(Modifier.width(6.dp))
-                                    Icon(
-                                        imageVector = Icons.AutoMirrored.Outlined.ArrowForward,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(18.dp),
-                                    )
-                                }
-                            } else {
-                                Button(
-                                    onClick = {
-                                        val unanswered = total - uiState.answeredCount
-                                        if (unanswered > 0 && session.mode == TestMode.EXAM) {
-                                            showFinishDialog = true
-                                        } else {
-                                            onFinishTest()
+                                    if (session.mode == TestMode.EXAM && !isLastQuestion) {
+                                        OutlinedButton(
+                                            onClick = { showFinishDialog = true },
+                                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                                            modifier = Modifier
+                                                .heightIn(min = 48.dp)
+                                                .testTag("early_finish_exam_button"),
+                                        ) {
+                                            Text("Terminar", maxLines = 1)
                                         }
-                                    },
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .heightIn(min = 48.dp)
-                                        .testTag("finish_test_button"),
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = MaterialTheme.colorScheme.secondary,
-                                        contentColor = MaterialTheme.colorScheme.onSecondary,
-                                    ),
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Outlined.Verified,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(18.dp),
-                                    )
-                                    Spacer(Modifier.width(6.dp))
-                                    Text(stringResource(R.string.finish_exam))
+                                    }
                                 }
                             }
 
-                            if (session.mode == TestMode.EXAM && !isLastQuestion) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
                                 OutlinedButton(
-                                    onClick = { showFinishDialog = true },
+                                    onClick = onPrevQuestion,
+                                    enabled = currentIndex > 0,
+                                    contentPadding = PaddingValues(horizontal = 12.dp),
                                     modifier = Modifier
                                         .heightIn(min = 48.dp)
-                                        .testTag("early_finish_exam_button"),
+                                        .testTag("prev_question_button"),
                                 ) {
-                                    Text("Terminar")
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Outlined.ArrowBack,
+                                        contentDescription = stringResource(R.string.prev_question),
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+
+                                if (session.mode == TestMode.PRACTICE && !isPracticeRevealed) {
+                                    Button(
+                                        onClick = { onCheckPracticeAnswer(question.number) },
+                                        enabled = canCheckPractice,
+                                        contentPadding = PaddingValues(horizontal = 10.dp),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = 48.dp)
+                                            .testTag("check_answer_button"),
+                                    ) {
+                                        Text(
+                                            text = stringResource(R.string.check_answer_short),
+                                            maxLines = 1,
+                                        )
+                                    }
+
+                                    if (!isLastQuestion) {
+                                        OutlinedButton(
+                                            onClick = onNextQuestion,
+                                            contentPadding = PaddingValues(horizontal = 12.dp),
+                                            modifier = Modifier
+                                                .heightIn(min = 48.dp)
+                                                .testTag("next_question_button"),
+                                        ) {
+                                            Text(
+                                                text = stringResource(R.string.next_question),
+                                                maxLines = 1,
+                                            )
+                                            Spacer(Modifier.width(4.dp))
+                                            Icon(
+                                                imageVector = Icons.AutoMirrored.Outlined.ArrowForward,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                        }
+                                    } else {
+                                        Button(
+                                            onClick = onFinishTest,
+                                            contentPadding = PaddingValues(horizontal = 12.dp),
+                                            modifier = Modifier
+                                                .heightIn(min = 48.dp)
+                                                .testTag("finish_test_button"),
+                                            colors = ButtonDefaults.buttonColors(
+                                                containerColor = MaterialTheme.colorScheme.secondary,
+                                                contentColor = MaterialTheme.colorScheme.onSecondary,
+                                            ),
+                                        ) {
+                                            Text("Finalizar", maxLines = 1)
+                                        }
+                                    }
+                                } else if (!isLastQuestion) {
+                                    Button(
+                                        onClick = onNextQuestion,
+                                        contentPadding = PaddingValues(horizontal = 14.dp),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = 48.dp)
+                                            .testTag("next_question_button"),
+                                    ) {
+                                        Text(
+                                            text = stringResource(R.string.next_question),
+                                            maxLines = 1,
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Outlined.ArrowForward,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
+                                } else {
+                                    Button(
+                                        onClick = {
+                                            val unanswered = total - uiState.answeredCount
+                                            if ((unanswered > 0 || uiState.deferredCount > 0) && session.mode == TestMode.EXAM) {
+                                                showFinishDialog = true
+                                            } else {
+                                                onFinishTest()
+                                            }
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 14.dp),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = 48.dp)
+                                            .testTag("finish_test_button"),
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = MaterialTheme.colorScheme.secondary,
+                                            contentColor = MaterialTheme.colorScheme.onSecondary,
+                                        ),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Outlined.Verified,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(stringResource(R.string.finish_exam), maxLines = 1)
+                                    }
                                 }
                             }
                         }
@@ -391,6 +500,31 @@ fun ActiveTestScreen(
                                                 )
                                             }
                                         }
+                                        if (isCurrentDeferred) {
+                                            Surface(
+                                                shape = RoundedCornerShape(8.dp),
+                                                color = extColors.deferredContainer,
+                                                border = BorderStroke(1.dp, extColors.deferredBorder),
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Outlined.Schedule,
+                                                        contentDescription = null,
+                                                        tint = extColors.deferredOnContainer,
+                                                        modifier = Modifier.size(14.dp),
+                                                    )
+                                                    Text(
+                                                        text = stringResource(R.string.deferred_badge),
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                        color = extColors.deferredOnContainer,
+                                                    )
+                                                }
+                                            }
+                                        }
                                         if (currentOverride != ManualOverride.NONE) {
                                             val isForcedFail = currentOverride == ManualOverride.FORCED_FAILED
                                             Surface(
@@ -415,6 +549,41 @@ fun ActiveTestScreen(
                                                     },
                                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                                                 )
+                                            }
+                                        }
+                                    }
+
+                                    if (isCurrentDeferred && session.mode == TestMode.EXAM && canCheckPractice) {
+                                        Surface(
+                                            shape = MaterialTheme.shapes.small,
+                                            color = extColors.deferredContainer.copy(alpha = 0.7f),
+                                            border = BorderStroke(1.dp, extColors.deferredBorder),
+                                        ) {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically,
+                                            ) {
+                                                Text(
+                                                    text = "Tienes una respuesta premarcada para más tarde.",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = extColors.deferredOnContainer,
+                                                    modifier = Modifier.weight(1f),
+                                                )
+                                                TextButton(
+                                                    onClick = { onUnmarkDeferred(question.number) },
+                                                    modifier = Modifier
+                                                        .heightIn(min = 48.dp)
+                                                        .testTag("confirm_deferred_button"),
+                                                ) {
+                                                    Text(
+                                                        text = stringResource(R.string.confirm_answer),
+                                                        color = extColors.deferredOnContainer,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                    )
+                                                }
                                             }
                                         }
                                     }
@@ -473,6 +642,7 @@ fun ActiveTestScreen(
                                 choice = choice,
                                 displayLanguage = session.displayLanguage,
                                 isSelected = isSelected,
+                                isPremarked = isPremarkedMode,
                                 isRevealed = isPracticeRevealed,
                                 isWinnerChoice = isWinnerLetter,
                                 onClick = { onToggleChoice(question, choice.key) },
@@ -608,6 +778,50 @@ fun ActiveTestScreen(
             }
 
             if (showNavigatorSheet) {
+                val questionStatuses = remember(
+                    uiState.questions,
+                    session.answersByQuestion,
+                    session.deferredNumbers,
+                    session.revealedNumbers,
+                    session.mode,
+                    uiState.progressByQuestion,
+                ) {
+                    uiState.questions.map { q ->
+                        val ans = session.answersByQuestion[q.number]
+                        val ansSet = QuestionEvaluation.selectionToSet(ans)
+                        val isComplete = ansSet.size >= q.requiredSelectionCount
+                        val isDeferred = q.number in session.deferredNumbers
+                        val isRevealed = q.number in session.revealedNumbers
+                        val override = QuestionEvaluation.parseManualOverride(
+                            uiState.progressByQuestion[q.number]?.manualOverride
+                        )
+                        val effectiveCorrect = when (override) {
+                            ManualOverride.FORCED_CORRECT -> true
+                            ManualOverride.FORCED_FAILED -> false
+                            ManualOverride.NONE -> QuestionEvaluation.isSelectionCorrect(q, ans)
+                        }
+                        when (session.mode) {
+                            TestMode.PRACTICE -> when {
+                                isRevealed && effectiveCorrect -> QuestionMapStatus.CORRECT
+                                isRevealed && !effectiveCorrect -> QuestionMapStatus.WRONG
+                                isDeferred || !ans.isNullOrBlank() -> QuestionMapStatus.DEFERRED
+                                else -> QuestionMapStatus.UNSEEN
+                            }
+                            TestMode.EXAM -> when {
+                                isDeferred -> QuestionMapStatus.DEFERRED
+                                isComplete && effectiveCorrect -> QuestionMapStatus.CORRECT
+                                isComplete && !effectiveCorrect -> QuestionMapStatus.WRONG
+                                !ans.isNullOrBlank() -> QuestionMapStatus.DEFERRED
+                                else -> QuestionMapStatus.UNSEEN
+                            }
+                        }
+                    }
+                }
+                val correctCount = questionStatuses.count { it == QuestionMapStatus.CORRECT }
+                val wrongCount = questionStatuses.count { it == QuestionMapStatus.WRONG }
+                val deferredMapCount = questionStatuses.count { it == QuestionMapStatus.DEFERRED }
+                val unseenCount = questionStatuses.count { it == QuestionMapStatus.UNSEEN }
+
                 ModalBottomSheet(onDismissRequest = { showNavigatorSheet = false }) {
                     Column(
                         modifier = Modifier
@@ -617,27 +831,59 @@ fun ActiveTestScreen(
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
                         Text(
-                            text = "Mapa de preguntas (${uiState.answeredCount}/$total respondidas)",
+                            text = "Mapa de preguntas (${correctCount + wrongCount}/$total corregidas)",
                             style = MaterialTheme.typography.titleLarge,
                         )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            MapLegendItem(
+                                color = MaterialTheme.colorScheme.secondaryContainer,
+                                borderColor = MaterialTheme.colorScheme.secondary,
+                                label = "${stringResource(R.string.map_legend_correct)} ($correctCount)",
+                            )
+                            MapLegendItem(
+                                color = MaterialTheme.colorScheme.errorContainer,
+                                borderColor = MaterialTheme.colorScheme.error,
+                                label = "${stringResource(R.string.map_legend_wrong)} ($wrongCount)",
+                            )
+                            MapLegendItem(
+                                color = extColors.deferredContainer,
+                                borderColor = extColors.deferredBorder,
+                                label = "${stringResource(R.string.map_legend_deferred)} ($deferredMapCount)",
+                            )
+                            MapLegendItem(
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                borderColor = MaterialTheme.colorScheme.outlineVariant,
+                                label = "${stringResource(R.string.map_legend_unseen)} ($unseenCount)",
+                            )
+                        }
                         LazyVerticalGrid(
                             columns = GridCells.Adaptive(minSize = 54.dp),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                             modifier = Modifier.heightIn(max = 360.dp),
                         ) {
-                            itemsIndexed(uiState.questions) { idx, q ->
+                            itemsIndexed(uiState.questions) { idx, _ ->
                                 val isCurrent = idx == currentIndex
-                                val isAnswered = !session.answersByQuestion[q.number].isNullOrBlank()
-                                val bg = when {
-                                    isCurrent -> MaterialTheme.colorScheme.primary
-                                    isAnswered -> MaterialTheme.colorScheme.secondaryContainer
-                                    else -> MaterialTheme.colorScheme.surfaceVariant
+                                val status = questionStatuses[idx]
+                                val bg = when (status) {
+                                    QuestionMapStatus.CORRECT -> MaterialTheme.colorScheme.secondaryContainer
+                                    QuestionMapStatus.WRONG -> MaterialTheme.colorScheme.errorContainer
+                                    QuestionMapStatus.DEFERRED -> extColors.deferredContainer
+                                    QuestionMapStatus.UNSEEN -> MaterialTheme.colorScheme.surfaceVariant
                                 }
-                                val fg = when {
-                                    isCurrent -> MaterialTheme.colorScheme.onPrimary
-                                    isAnswered -> MaterialTheme.colorScheme.onSecondaryContainer
-                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                val fg = when (status) {
+                                    QuestionMapStatus.CORRECT -> MaterialTheme.colorScheme.onSecondaryContainer
+                                    QuestionMapStatus.WRONG -> MaterialTheme.colorScheme.onErrorContainer
+                                    QuestionMapStatus.DEFERRED -> extColors.deferredOnContainer
+                                    QuestionMapStatus.UNSEEN -> MaterialTheme.colorScheme.onSurfaceVariant
+                                }
+                                val border = when {
+                                    isCurrent -> BorderStroke(2.5.dp, MaterialTheme.colorScheme.primary)
+                                    status == QuestionMapStatus.DEFERRED -> BorderStroke(1.dp, extColors.deferredBorder)
+                                    else -> null
                                 }
                                 Surface(
                                     onClick = {
@@ -646,12 +892,16 @@ fun ActiveTestScreen(
                                     },
                                     shape = RoundedCornerShape(12.dp),
                                     color = bg,
-                                    modifier = Modifier.heightIn(min = 48.dp),
+                                    border = border,
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("question_map_item_${idx + 1}"),
                                 ) {
                                     Box(contentAlignment = Alignment.Center) {
                                         Text(
                                             text = "${idx + 1}",
                                             style = MonoBadgeTextStyle,
+                                            fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Medium,
                                             color = fg,
                                         )
                                     }
@@ -664,15 +914,21 @@ fun ActiveTestScreen(
 
             if (showFinishDialog) {
                 val unanswered = total - uiState.answeredCount
+                val deferredTotal = uiState.deferredCount
                 AlertDialog(
                     onDismissRequest = { showFinishDialog = false },
                     title = { Text("¿Finalizar examen ahora?") },
                     text = {
                         Text(
-                            if (unanswered > 0) {
-                                "Tienes $unanswered pregunta(s) sin responder de $total. Al finalizar verás la corrección completa y los votos de la comunidad."
-                            } else {
-                                "Has respondido las $total preguntas. ¿Quieres pasar al resumen y corrección?"
+                            when {
+                                deferredTotal > 0 && unanswered > 0 ->
+                                    "Tienes $deferredTotal pregunta(s) para responder más tarde y $unanswered sin responder de $total. Al finalizar verás la corrección completa y los votos de la comunidad."
+                                deferredTotal > 0 ->
+                                    "Tienes $deferredTotal pregunta(s) marcadas para responder más tarde de $total. Al finalizar verás la corrección completa y los votos de la comunidad."
+                                unanswered > 0 ->
+                                    "Tienes $unanswered pregunta(s) sin responder de $total. Al finalizar verás la corrección completa y los votos de la comunidad."
+                                else ->
+                                    "Has respondido las $total preguntas. ¿Quieres pasar al resumen y corrección?"
                             }
                         )
                     },
@@ -716,24 +972,60 @@ fun ActiveTestScreen(
     }
 }
 
+private enum class QuestionMapStatus {
+    CORRECT,
+    WRONG,
+    DEFERRED,
+    UNSEEN,
+}
+
+@Composable
+private fun MapLegendItem(
+    color: androidx.compose.ui.graphics.Color,
+    borderColor: androidx.compose.ui.graphics.Color,
+    label: String,
+) {
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Surface(
+            modifier = Modifier.size(12.dp),
+            shape = CircleShape,
+            color = color,
+            border = BorderStroke(1.dp, borderColor),
+        ) {}
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
 @Composable
 private fun ChoiceOptionCard(
     choice: QuestionChoice,
     displayLanguage: DisplayLanguage,
     isSelected: Boolean,
+    isPremarked: Boolean,
     isRevealed: Boolean,
     isWinnerChoice: Boolean,
     onClick: () -> Unit,
 ) {
+    val extColors = MaterialTheme.extendedColors
+    val isPremarkedSelected = isSelected && !isRevealed && isPremarked
     val containerColor = when {
         isRevealed && isWinnerChoice -> MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f)
         isRevealed && isSelected && !isWinnerChoice -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.72f)
+        isPremarkedSelected -> extColors.deferredContainer
         isSelected -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
         else -> MaterialTheme.colorScheme.surface
     }
     val borderColor = when {
         isRevealed && isWinnerChoice -> MaterialTheme.colorScheme.secondary
         isRevealed && isSelected && !isWinnerChoice -> MaterialTheme.colorScheme.error
+        isPremarkedSelected -> extColors.deferredBorder
         isSelected -> MaterialTheme.colorScheme.primary
         else -> MaterialTheme.colorScheme.outlineVariant
     }
@@ -763,6 +1055,7 @@ private fun ChoiceOptionCard(
                         when {
                             isRevealed && isWinnerChoice -> MaterialTheme.colorScheme.secondary
                             isRevealed && isSelected && !isWinnerChoice -> MaterialTheme.colorScheme.error
+                            isPremarkedSelected -> extColors.deferredBadge
                             isSelected -> MaterialTheme.colorScheme.primary
                             else -> MaterialTheme.colorScheme.surfaceVariant
                         }
@@ -773,6 +1066,7 @@ private fun ChoiceOptionCard(
                     text = choice.key,
                     style = MonoBadgeTextStyle,
                     color = when {
+                        isPremarkedSelected -> extColors.deferredOnBadge
                         isSelected || (isRevealed && isWinnerChoice) -> MaterialTheme.colorScheme.onPrimary
                         else -> MaterialTheme.colorScheme.onSurfaceVariant
                     },
@@ -782,7 +1076,7 @@ private fun ChoiceOptionCard(
             Text(
                 text = choice.textFor(displayLanguage),
                 style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurface,
+                color = if (isPremarkedSelected) extColors.deferredOnContainer else MaterialTheme.colorScheme.onSurface,
                 fontWeight = if (isSelected) FontWeight.Medium else FontWeight.Normal,
                 modifier = Modifier.weight(1f),
             )
@@ -793,6 +1087,13 @@ private fun ChoiceOptionCard(
                     contentDescription = "Opción correcta según la comunidad",
                     tint = MaterialTheme.colorScheme.secondary,
                     modifier = Modifier.size(20.dp),
+                )
+            } else if (isPremarkedSelected) {
+                Icon(
+                    imageVector = Icons.Outlined.Schedule,
+                    contentDescription = stringResource(R.string.premarked_badge),
+                    tint = extColors.deferredOnContainer,
+                    modifier = Modifier.size(18.dp),
                 )
             }
         }

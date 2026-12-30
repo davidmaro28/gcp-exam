@@ -78,6 +78,10 @@ service cloud.firestore {
              data.revealedNumbers is list &&
              data.revealedNumbers.size() <= 1500 &&
              (data.revealedNumbers.size() == 0 || data.revealedNumbers[0] is int) &&
+             (!('deferredNumbers' in data) ||
+              (data.deferredNumbers is list &&
+               data.deferredNumbers.size() <= 1500 &&
+               (data.deferredNumbers.size() == 0 || data.deferredNumbers[0] is int))) &&
              data.displayLanguage is string &&
              data.displayLanguage in ['EN', 'ES'] &&
              data.completed is bool &&
@@ -160,7 +164,7 @@ service cloud.firestore {
                        ]) &&
                        incoming().keys().hasOnly([
                          'examId', 'mode', 'poolType', 'selectionType', 'questionNumbers',
-                         'currentIndex', 'answersMap', 'revealedNumbers',
+                         'currentIndex', 'answersMap', 'revealedNumbers', 'deferredNumbers',
                          'displayLanguage', 'completed', 'clientUpdatedAt', 'createdAt', 'updatedAt'
                        ]) &&
                        isValidTestSession(incoming());
@@ -176,7 +180,7 @@ service cloud.firestore {
                        incoming().questionNumbers == existing().questionNumbers &&
                        incoming().createdAt == existing().createdAt &&
                        incoming().diff(existing()).affectedKeys().hasOnly([
-                         'currentIndex', 'answersMap', 'revealedNumbers',
+                         'currentIndex', 'answersMap', 'revealedNumbers', 'deferredNumbers',
                          'displayLanguage', 'completed', 'clientUpdatedAt', 'updatedAt'
                        ]);
 

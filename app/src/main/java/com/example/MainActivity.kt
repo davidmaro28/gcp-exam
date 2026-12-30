@@ -284,6 +284,8 @@ fun AceExamApp() {
                 onGoToIndex = testVm::goToIndex,
                 onPrevQuestion = testVm::goPrevious,
                 onNextQuestion = testVm::goNext,
+                onDeferQuestion = testVm::deferCurrentQuestion,
+                onUnmarkDeferred = testVm::unmarkDeferredQuestion,
                 onCheckPracticeAnswer = testVm::checkPracticeAnswer,
                 onFinishTest = {
                     testVm.completeSession {

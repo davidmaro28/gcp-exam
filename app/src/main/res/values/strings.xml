@@ -20,6 +20,15 @@
     <string name="mark_correct">Marcar como correcta</string>
     <string name="report_translation">Reportar traducción</string>
     <string name="check_answer">Comprobar respuesta</string>
+    <string name="check_answer_short">Comprobar</string>
+    <string name="answer_later">Responder más tarde</string>
+    <string name="confirm_answer">Confirmar</string>
+    <string name="deferred_badge">Más tarde</string>
+    <string name="premarked_badge">Premarcada</string>
+    <string name="map_legend_correct">Correcta</string>
+    <string name="map_legend_wrong">Errónea</string>
+    <string name="map_legend_deferred">Más tarde</string>
+    <string name="map_legend_unseen">Sin ver</string>
     <string name="next_question">Siguiente</string>
     <string name="prev_question">Anterior</string>
     <string name="finish_exam">Finalizar examen</string>

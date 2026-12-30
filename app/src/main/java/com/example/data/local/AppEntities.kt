@@ -34,6 +34,7 @@ data class TestSessionEntity(
     val currentIndex: Int,
     val answersJson: String,
     val revealedNumbersJson: String,
+    val deferredNumbersJson: String = "[]",
     val displayLanguage: String,
     val completed: Boolean,
     val createdAt: Long,

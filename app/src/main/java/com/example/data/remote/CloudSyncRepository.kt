@@ -161,6 +161,7 @@ class CloudSyncRepository(
             }
             val answers = answersMapAdapter.fromJson(entity.answersJson).orEmpty()
             val revealed = intListAdapter.fromJson(entity.revealedNumbersJson).orEmpty()
+            val deferred = intListAdapter.fromJson(entity.deferredNumbersJson).orEmpty()
 
             val docRef = db.collection("users").document(uid)
                 .collection("active_sessions").document(entity.sessionId)
@@ -182,6 +183,7 @@ class CloudSyncRepository(
                 currentIndex = entity.currentIndex.coerceIn(0, questionNums.lastIndex).toLong(),
                 answersMap = answers,
                 revealedNumbers = revealed.map { it.toLong() },
+                deferredNumbers = deferred.map { it.toLong() },
                 displayLanguage = entity.displayLanguage,
                 completed = entity.completed,
                 clientUpdatedAt = entity.updatedAt,

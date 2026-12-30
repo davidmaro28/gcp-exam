@@ -750,6 +750,7 @@ sealed interface TestSessionUiState {
         val commentsByQuestion: Map<Int, List<QuestionComment>>,
         val hasSpanishTranslation: Boolean,
         val answeredCount: Int,
+        val deferredCount: Int = 0,
     ) : TestSessionUiState
 }
 
@@ -783,6 +784,10 @@ class TestSessionViewModel(
         val safeIdx = session.currentIndex.coerceIn(0, questions.lastIndex)
         val currentQuestion = questions[safeIdx]
         val answeredCount = questions.count { !session.answersByQuestion[it.number].isNullOrBlank() }
+        val deferredCount = questions.count { q ->
+            val isRevealedPractice = session.mode == TestMode.PRACTICE && q.number in session.revealedNumbers
+            !isRevealedPractice && q.number in session.deferredNumbers
+        }
         TestSessionUiState.Ready(
             session = session.copy(currentIndex = safeIdx),
             questions = questions,
@@ -791,6 +796,7 @@ class TestSessionViewModel(
             commentsByQuestion = comments,
             hasSpanishTranslation = bank.hasSpanishTranslation,
             answeredCount = answeredCount,
+            deferredCount = deferredCount,
         )
     }.stateIn(
         scope = viewModelScope,
@@ -847,8 +853,64 @@ class TestSessionViewModel(
 
     fun goNext() {
         val ready = uiState.value as? TestSessionUiState.Ready ?: return
-        if (ready.session.currentIndex < ready.questions.lastIndex) {
-            goToIndex(ready.session.currentIndex + 1)
+        if (ready.session.currentIndex >= ready.questions.lastIndex) return
+        val current = ready.currentQuestion
+        val nextIndex = ready.session.currentIndex + 1
+        val shouldDefer = when (ready.session.mode) {
+            TestMode.PRACTICE -> current.number !in ready.session.revealedNumbers
+            TestMode.EXAM -> {
+                val selectedSet = QuestionEvaluation.selectionToSet(
+                    ready.session.answersByQuestion[current.number]
+                )
+                selectedSet.size < current.requiredSelectionCount
+            }
+        }
+        if (shouldDefer) {
+            viewModelScope.launch {
+                repository.deferSessionQuestion(
+                    sessionId = sessionId,
+                    questionNumber = current.number,
+                    advanceToIndex = nextIndex,
+                )
+            }
+        } else {
+            goToIndex(nextIndex)
+        }
+    }
+
+    fun deferCurrentQuestion() {
+        val ready = uiState.value as? TestSessionUiState.Ready ?: return
+        if (ready.session.completed) return
+        val current = ready.currentQuestion
+        if (ready.session.mode == TestMode.PRACTICE && current.number in ready.session.revealedNumbers) {
+            return
+        }
+        val nextIndex = if (ready.session.currentIndex < ready.questions.lastIndex) {
+            ready.session.currentIndex + 1
+        } else {
+            null
+        }
+        viewModelScope.launch {
+            repository.deferSessionQuestion(
+                sessionId = sessionId,
+                questionNumber = current.number,
+                advanceToIndex = nextIndex,
+            )
+            if (nextIndex == null) {
+                _toastMessage.value = "Pregunta #${current.number} marcada para responder más tarde."
+            }
+        }
+    }
+
+    fun unmarkDeferredQuestion(questionNumber: Int) {
+        val ready = uiState.value as? TestSessionUiState.Ready ?: return
+        if (ready.session.completed) return
+        viewModelScope.launch {
+            repository.unmarkDeferredQuestion(
+                sessionId = sessionId,
+                questionNumber = questionNumber,
+            )
+            _toastMessage.value = "Pregunta #$questionNumber quitada de responder más tarde."
         }
     }
 

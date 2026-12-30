@@ -67,6 +67,7 @@ data class DecodedTestSession(
     val currentIndex: Int,
     val answersByQuestion: Map<Int, String>,
     val revealedNumbers: Set<Int>,
+    val deferredNumbers: Set<Int> = emptySet(),
     val displayLanguage: DisplayLanguage,
     val completed: Boolean,
 )
@@ -729,6 +730,7 @@ class AceRepository(
             currentIndex = 0,
             answersJson = "{}",
             revealedNumbersJson = "[]",
+            deferredNumbersJson = "[]",
             displayLanguage = DisplayLanguage.EN.name,
             completed = false,
             createdAt = now,
@@ -801,10 +803,13 @@ class AceRepository(
         val examId = current.examId.ifBlank { DEFAULT_EXAM_ID }
 
         val revealed = cloudSync.decodeIntList(current.revealedNumbersJson).toMutableSet()
+        val deferred = cloudSync.decodeIntList(current.deferredNumbersJson).toMutableSet()
         val alreadyRevealed = !revealed.add(questionNumber)
+        deferred.remove(questionNumber)
         val now = System.currentTimeMillis()
         val updatedSession = current.copy(
             revealedNumbersJson = cloudSync.encodeIntList(revealed.sorted()),
+            deferredNumbersJson = cloudSync.encodeIntList(deferred.sorted()),
             updatedAt = now,
         )
         dao.upsertSession(updatedSession)
@@ -818,6 +823,50 @@ class AceRepository(
             val isCorrect = QuestionEvaluation.isSelectionCorrect(question, selected)
             recordAutomaticOutcome(userId = userId, examId = examId, questionNumber = questionNumber, isCorrect = isCorrect, now = now)
         }
+    }
+
+    suspend fun deferSessionQuestion(
+        sessionId: String,
+        questionNumber: Int,
+        advanceToIndex: Int? = null,
+    ) {
+        val userId = _activeUserId.value
+        val current = dao.getSessionByIdOnce(userId, sessionId) ?: return
+        if (current.completed) return
+        val qNums = cloudSync.decodeIntList(current.questionNumbersJson)
+        if (qNums.isEmpty()) return
+        val revealed = cloudSync.decodeIntList(current.revealedNumbersJson).toSet()
+        val deferred = cloudSync.decodeIntList(current.deferredNumbersJson).toMutableSet()
+        var changed = false
+        if (current.mode != TestMode.PRACTICE.name || questionNumber !in revealed) {
+            changed = deferred.add(questionNumber)
+        }
+        val targetIndex = advanceToIndex?.coerceIn(0, qNums.lastIndex) ?: current.currentIndex
+        if (!changed && targetIndex == current.currentIndex) return
+        val updated = current.copy(
+            deferredNumbersJson = cloudSync.encodeIntList(deferred.sorted()),
+            currentIndex = targetIndex,
+            updatedAt = System.currentTimeMillis(),
+        )
+        dao.upsertSession(updated)
+        pushSessionInBackground(updated)
+    }
+
+    suspend fun unmarkDeferredQuestion(
+        sessionId: String,
+        questionNumber: Int,
+    ) {
+        val userId = _activeUserId.value
+        val current = dao.getSessionByIdOnce(userId, sessionId) ?: return
+        if (current.completed) return
+        val deferred = cloudSync.decodeIntList(current.deferredNumbersJson).toMutableSet()
+        if (!deferred.remove(questionNumber)) return
+        val updated = current.copy(
+            deferredNumbersJson = cloudSync.encodeIntList(deferred.sorted()),
+            updatedAt = System.currentTimeMillis(),
+        )
+        dao.upsertSession(updated)
+        pushSessionInBackground(updated)
     }
 
     suspend fun completeSession(sessionId: String) {
@@ -1143,6 +1192,7 @@ class AceRepository(
                         currentIndex = rem.currentIndex.toInt(),
                         answersJson = cloudSync.encodeAnswersMap(rem.answersMap),
                         revealedNumbersJson = cloudSync.encodeIntList(rem.revealedNumbers.map { it.toInt() }),
+                        deferredNumbersJson = cloudSync.encodeIntList(rem.deferredNumbers.map { it.toInt() }),
                         displayLanguage = rem.displayLanguage,
                         completed = rem.completed,
                         createdAt = rem.createdAt?.toDate()?.time ?: rem.clientUpdatedAt,
@@ -1166,6 +1216,7 @@ class AceRepository(
                             currentIndex = rem.currentIndex.toInt(),
                             answersJson = cloudSync.encodeAnswersMap(rem.answersMap),
                             revealedNumbersJson = cloudSync.encodeIntList(rem.revealedNumbers.map { it.toInt() }),
+                            deferredNumbersJson = cloudSync.encodeIntList(rem.deferredNumbers.map { it.toInt() }),
                             displayLanguage = rem.displayLanguage,
                             completed = rem.completed,
                             createdAt = local.createdAt,
@@ -1279,6 +1330,7 @@ class AceRepository(
             k.toIntOrNull()?.let { it to v }
         }.toMap()
         val revealed = cloudSync.decodeIntList(entity.revealedNumbersJson).toSet()
+        val deferred = cloudSync.decodeIntList(entity.deferredNumbersJson).toSet()
         return DecodedTestSession(
             entity = entity,
             examId = entity.examId.ifBlank { DEFAULT_EXAM_ID },
@@ -1290,6 +1342,7 @@ class AceRepository(
             currentIndex = entity.currentIndex.coerceIn(0, (qNums.size - 1).coerceAtLeast(0)),
             answersByQuestion = answersByQ,
             revealedNumbers = revealed,
+            deferredNumbers = deferred,
             displayLanguage = DisplayLanguage.entries.firstOrNull { it.name == entity.displayLanguage }
                 ?: DisplayLanguage.EN,
             completed = entity.completed,

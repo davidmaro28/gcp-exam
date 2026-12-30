@@ -14,7 +14,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         TranslationReportEntity::class,
         CustomExamEntity::class,
     ],
-    version = 3,
+    version = 4,
     exportSchema = false,
 )
 abstract class AceDatabase : RoomDatabase() {
@@ -173,6 +173,14 @@ abstract class AceDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_3_4: Migration = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "ALTER TABLE test_sessions ADD COLUMN deferredNumbersJson TEXT NOT NULL DEFAULT '[]'"
+                )
+            }
+        }
+
         fun getInstance(context: Context): AceDatabase =
             instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
@@ -180,7 +188,7 @@ abstract class AceDatabase : RoomDatabase() {
                     AceDatabase::class.java,
                     "ace_exam_local.db",
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                     .build()
                     .also { instance = it }
             }

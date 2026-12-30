@@ -61,3 +61,17 @@ val CloudSurfaceVariantDark = Color(0xFF1E293B)
 val CloudOnSurfaceVariantDark = Color(0xFF94A3B8)
 val CloudOutlineDark = Color(0xFF334155)
 val CloudOutlineVariantDark = Color(0xFF1E293B)
+
+// Deferred / Premarked — Light Yellow Semantic Tokens
+val DeferredContainerLight = Color(0xFFFFF7B8)
+val DeferredOnContainerLight = Color(0xFF594200)
+val DeferredBorderLight = Color(0xFFE0B400)
+val DeferredBadgeLight = Color(0xFFEAB308)
+val DeferredOnBadgeLight = Color(0xFF3B2B00)
+
+val DeferredContainerDark = Color(0xFF4A3D00)
+val DeferredOnContainerDark = Color(0xFFFFF1A8)
+val DeferredBorderDark = Color(0xFFF2C94C)
+val DeferredBadgeDark = Color(0xFFD4A000)
+val DeferredOnBadgeDark = Color(0xFF231900)
+
